@@ -58,7 +58,6 @@ pub const TEXT_HALO_PAD: f64 = 4.0; // per-side expansion for 8px stroke
 
 pub const LANDMARK_BADGE_R: f64 = 26.0;
 pub const LANDMARK_BADGE_STROKE: f64 = 2.5;
-pub const LANDMARK_DOT_R: f64 = 9.0;
 pub const LANDMARK_LABEL_GAP: f64 = 12.0;
 
 pub const MARKER_HALO_R: f64 = 34.0;

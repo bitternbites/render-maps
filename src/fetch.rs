@@ -13,7 +13,9 @@ use tokio::task::JoinSet;
 use crate::cache::{CacheStore, StagedTempFile};
 use crate::error::RenderError;
 use crate::projection::TileCoord;
-use crate::style::{FONT_SHA256, FONT_URL, OPENFREEMAP_TILEJSON_URL};
+use crate::style::{
+    FONT_SHA256, FONT_URL, OPENFREEMAP_TILEJSON_URL, OSM_TILE_URL_TEMPLATE, USER_AGENT,
+};
 use crate::verify::decode_png_to_rgb;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,7 +24,6 @@ const TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RETRIES: usize = 3;
 const OPENFREEMAP_CONCURRENCY: usize = 4;
 const OSMF_CONCURRENCY: usize = 2;
-const DEFAULT_OSM_TILE_TEMPLATE: &str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CacheStats {
@@ -52,11 +53,105 @@ pub struct Fetcher {
     retry_base_delay_ms: u64,
 }
 
+/// Load and SHA-256 verify the cached CJK font without constructing an HTTP client.
+/// Returns `Ok(None)` on cache miss (and removes any corrupt cached file).
+pub async fn load_cached_font(
+    cache: &CacheStore,
+    expected_sha: &str,
+) -> Result<Option<Arc<Vec<u8>>>, RenderError> {
+    let font_path = cache.font_path();
+    if !font_path.exists() {
+        return Ok(None);
+    }
+    let p_clone = font_path.clone();
+    let exp_clone = expected_sha.to_string();
+    let check = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, RenderError> {
+        let bytes = fs::read(&p_clone).map_err(|e| RenderError::CacheIo {
+            target: p_clone.display().to_string(),
+            message: format!("failed to read cached font: {e}"),
+        })?;
+        let actual = sha256_hex(&bytes);
+        if actual == exp_clone {
+            Ok(Some(bytes))
+        } else {
+            tracing::warn!(
+                path = %p_clone.display(),
+                expected = %exp_clone,
+                actual = %actual,
+                "cached font SHA-256 mismatch; deleting and re-downloading once"
+            );
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|e| RenderError::FontIntegrity {
+        target: font_path.display().to_string(),
+        message: format!("font verification task panicked: {e}"),
+    })??;
+
+    if let Some(valid_bytes) = check {
+        tracing::debug!(path = %font_path.display(), bytes = valid_bytes.len(), "font cache hit");
+        return Ok(Some(Arc::new(valid_bytes)));
+    }
+    cache.remove_corrupt(&font_path);
+    Ok(None)
+}
+
+async fn probe_cached_tiles(
+    cache: CacheStore,
+    tiles: Vec<TileCoord>,
+    bypass_cache: bool,
+    path_for: impl Fn(&CacheStore, TileCoord) -> std::path::PathBuf + Send + 'static,
+    validate: fn(&[u8]) -> bool,
+    kind_label: &'static str,
+) -> Result<(BTreeMap<TileCoord, Vec<u8>>, Vec<TileCoord>, CacheStats), RenderError> {
+    if bypass_cache {
+        let stats = CacheStats {
+            hits: 0,
+            misses: tiles.len(),
+        };
+        return Ok((BTreeMap::new(), tiles, stats));
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut results: BTreeMap<TileCoord, Vec<u8>> = BTreeMap::new();
+        let mut stats = CacheStats::default();
+        let mut to_fetch: Vec<TileCoord> = Vec::new();
+        for tile in tiles {
+            let path = path_for(&cache, tile);
+            if path.exists() {
+                match fs::read(&path) {
+                    Ok(bytes) if validate(&bytes) => {
+                        stats.hits += 1;
+                        results.insert(tile, bytes);
+                        continue;
+                    }
+                    Ok(_) | Err(_) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            kind = kind_label,
+                            "corrupt cached tile; removing and re-fetching"
+                        );
+                        cache.remove_corrupt(&path);
+                    }
+                }
+            }
+            stats.misses += 1;
+            to_fetch.push(tile);
+        }
+        (results, to_fetch, stats)
+    })
+    .await
+    .map_err(|e| RenderError::CacheIo {
+        target: kind_label.to_string(),
+        message: format!("cache probe task panicked: {e}"),
+    })
+}
+
 impl Fetcher {
     pub fn new() -> Result<Self, RenderError> {
         Self::with_endpoints(
             OPENFREEMAP_TILEJSON_URL.to_string(),
-            DEFAULT_OSM_TILE_TEMPLATE.to_string(),
+            OSM_TILE_URL_TEMPLATE.to_string(),
             FONT_URL.to_string(),
             FONT_SHA256.to_string(),
             500,
@@ -71,12 +166,8 @@ impl Fetcher {
         font_sha256: String,
         retry_base_delay_ms: u64,
     ) -> Result<Self, RenderError> {
-        let user_agent = format!(
-            "render-maps/{} (+https://github.com/bitternbites/render-maps)",
-            env!("CARGO_PKG_VERSION")
-        );
         let client = reqwest::Client::builder()
-            .user_agent(user_agent)
+            .user_agent(USER_AGENT)
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .timeout(TOTAL_TIMEOUT)
@@ -170,43 +261,11 @@ impl Fetcher {
     /// Ensure the locked Traditional Chinese font exists in XDG cache and matches `FONT_SHA256`.
     /// Never falls back to system fonts; corrupt cache is deleted and re-fetched once.
     pub async fn ensure_font(&self, cache: &CacheStore) -> Result<Arc<Vec<u8>>, RenderError> {
+        if let Some(cached) = load_cached_font(cache, &self.font_sha256).await? {
+            return Ok(cached);
+        }
         let font_path = cache.font_path();
         let expected_sha = self.font_sha256.clone();
-
-        if font_path.exists() {
-            let p_clone = font_path.clone();
-            let exp_clone = expected_sha.clone();
-            let check =
-                tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, RenderError> {
-                    let bytes = fs::read(&p_clone).map_err(|e| RenderError::CacheIo {
-                        target: p_clone.display().to_string(),
-                        message: format!("failed to read cached font: {e}"),
-                    })?;
-                    let actual = sha256_hex(&bytes);
-                    if actual == exp_clone {
-                        Ok(Some(bytes))
-                    } else {
-                        tracing::warn!(
-                            path = %p_clone.display(),
-                            expected = %exp_clone,
-                            actual = %actual,
-                            "cached font SHA-256 mismatch; deleting and re-downloading once"
-                        );
-                        Ok(None)
-                    }
-                })
-                .await
-                .map_err(|e| RenderError::FontIntegrity {
-                    target: font_path.display().to_string(),
-                    message: format!("font verification task panicked: {e}"),
-                })??;
-
-            if let Some(valid_bytes) = check {
-                tracing::debug!(path = %font_path.display(), bytes = valid_bytes.len(), "font cache hit");
-                return Ok(Arc::new(valid_bytes));
-            }
-            cache.remove_corrupt(&font_path);
-        }
 
         tracing::info!(url = %self.font_url, "downloading locked CJK font asset");
         let bytes = match self
@@ -362,31 +421,16 @@ impl Fetcher {
         template: &str,
         bypass_cache: bool,
     ) -> Result<BatchResult, RenderError> {
-        let mut results: BTreeMap<TileCoord, Vec<u8>> = BTreeMap::new();
-        let mut stats = CacheStats::default();
-        let mut to_fetch: Vec<TileCoord> = Vec::new();
-
-        for &tile in tiles {
-            let path = cache.mvt_tile_path(version, tile);
-            if !bypass_cache && path.exists() {
-                match fs::read(&path) {
-                    Ok(bytes) if is_valid_pbf_blob(&bytes) => {
-                        stats.hits += 1;
-                        results.insert(tile, bytes);
-                        continue;
-                    }
-                    Ok(_) | Err(_) => {
-                        tracing::warn!(
-                            path = %path.display(),
-                            "corrupt cached MVT tile; removing and re-fetching"
-                        );
-                        cache.remove_corrupt(&path);
-                    }
-                }
-            }
-            stats.misses += 1;
-            to_fetch.push(tile);
-        }
+        let ver_for_probe = version.to_string();
+        let (mut results, to_fetch, stats) = probe_cached_tiles(
+            cache.clone(),
+            tiles.to_vec(),
+            bypass_cache,
+            move |c, t| c.mvt_tile_path(&ver_for_probe, t),
+            is_valid_pbf_blob,
+            "mvt",
+        )
+        .await?;
 
         if to_fetch.is_empty() {
             return Ok(BatchResult::Complete(results, stats));
@@ -405,16 +449,24 @@ impl Fetcher {
                 match outcome {
                     HttpOutcome::NotFound(code) => Ok((tile, None, Some(code))),
                     HttpOutcome::Ok(bytes) => {
-                        if !is_valid_pbf_blob(&bytes) {
-                            return Err(RenderError::MvtDecode {
-                                target: url,
-                                message: "downloaded MVT payload is empty or invalid protobuf"
-                                    .to_string(),
-                            });
-                        }
                         let path = cache_clone.mvt_tile_path(&ver, tile);
-                        StagedTempFile::write(&path, &bytes)?.commit_replace(false)?;
-                        Ok((tile, Some(bytes), None))
+                        let validated = tokio::task::spawn_blocking(move || {
+                            if !is_valid_pbf_blob(&bytes) {
+                                return Err(RenderError::MvtDecode {
+                                    target: url,
+                                    message: "downloaded MVT payload is empty or invalid protobuf"
+                                        .to_string(),
+                                });
+                            }
+                            StagedTempFile::write(&path, &bytes)?.commit_replace(false)?;
+                            Ok(bytes)
+                        })
+                        .await
+                        .map_err(|e| RenderError::MvtDecode {
+                            target: "mvt_validate".to_string(),
+                            message: format!("MVT validation task panicked: {e}"),
+                        })??;
+                        Ok((tile, Some(validated), None))
                     }
                 }
             });
@@ -455,31 +507,15 @@ impl Fetcher {
             .into_iter()
             .collect();
 
-        let mut results: BTreeMap<TileCoord, Vec<u8>> = BTreeMap::new();
-        let mut stats = CacheStats::default();
-        let mut to_fetch: Vec<TileCoord> = Vec::new();
-
-        for &tile in &unique_tiles {
-            let path = cache.osm_tile_path(tile);
-            if !refresh && path.exists() {
-                match fs::read(&path) {
-                    Ok(bytes) if is_valid_osm_png(&bytes) => {
-                        stats.hits += 1;
-                        results.insert(tile, bytes);
-                        continue;
-                    }
-                    Ok(_) | Err(_) => {
-                        tracing::warn!(
-                            path = %path.display(),
-                            "corrupt cached OSM PNG tile; removing and re-fetching"
-                        );
-                        cache.remove_corrupt(&path);
-                    }
-                }
-            }
-            stats.misses += 1;
-            to_fetch.push(tile);
-        }
+        let (mut results, to_fetch, stats) = probe_cached_tiles(
+            cache.clone(),
+            unique_tiles,
+            refresh,
+            |c, t| c.osm_tile_path(t),
+            is_valid_osm_png,
+            "osm",
+        )
+        .await?;
 
         if to_fetch.is_empty() {
             return Ok((results, stats));
@@ -498,16 +534,24 @@ impl Fetcher {
                         message: format!("OSM raster tile returned HTTP {code}"),
                     }),
                     HttpOutcome::Ok(bytes) => {
-                        if !is_valid_osm_png(&bytes) {
-                            return Err(RenderError::Network {
-                                target: url,
-                                message: "downloaded OSM tile is not a valid 256x256 PNG"
-                                    .to_string(),
-                            });
-                        }
                         let path = cache_clone.osm_tile_path(tile);
-                        StagedTempFile::write(&path, &bytes)?.commit_replace(false)?;
-                        Ok((tile, bytes))
+                        let validated = tokio::task::spawn_blocking(move || {
+                            if !is_valid_osm_png(&bytes) {
+                                return Err(RenderError::Network {
+                                    target: url,
+                                    message: "downloaded OSM tile is not a valid 256x256 PNG"
+                                        .to_string(),
+                                });
+                            }
+                            StagedTempFile::write(&path, &bytes)?.commit_replace(false)?;
+                            Ok(bytes)
+                        })
+                        .await
+                        .map_err(|e| RenderError::Network {
+                            target: "osm_validate".to_string(),
+                            message: format!("OSM validation task panicked: {e}"),
+                        })??;
+                        Ok((tile, validated))
                     }
                 }
             });

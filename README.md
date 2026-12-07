@@ -1,14 +1,18 @@
 # render-maps
 
-Deterministic, pure-Rust CLI that converts a Google Maps GPS link (`?q=loc:<lat>,<lon>`) into fixed Morandi-toned square vector (`.svg`) and print-ready raster (`.png`) maps designed for **7 cm × 7 cm** journal photo prints, plus optional OpenStreetMap 50/50 alignment verification outputs.
+A pure-Rust CLI that turns a Google Maps link into square muted-color SVG and print-ready PNG maps for 7 cm × 7 cm journal prints, with optional OpenStreetMap overlay verification.
 
-## Architecture
+<p align="center">
+  <img src="docs/assets/bali-example.png" width="420" alt="Rendered map for 25.1676167, 121.4200611">
+</p>
 
-- **Pure Rust end-to-end**: No Python, no external `rsvg-convert`, no runtime AI parameter tweaking.
-- **Data source**: Fixed [OpenFreeMap](https://tiles.openfreemap.org/planet) OpenMapTiles vector tiles (`z_mvt = min(zoom, 14)`) with automatic HTTP 404/410 TileJSON snapshot self-heal.
-- **Two-phase async pipeline (`tokio`)**:
-  - **Phase 1 (`tokio::try_join!`)**: Concurrent provisioning of the SHA-256–verified Traditional Chinese font (`NotoSansCJKtc-Regular.otf`), OpenFreeMap MVT fetch (`Semaphore(4)`) + integer-grid `i_overlay` polygon union & drift-bounded Catmull-Rom smoothing (`≤ 2.5 px`), and optional OSM raster verification basemap (`Semaphore(2)`).
-  - **Phase 2 (`spawn_blocking`)**: Deterministic single-threaded `rustybuzz` text shaping & 2D collision placement (`max 6 #labels + max 3 #landmarks`) → SVG emission → hardened `resvg` rasterization → 24-bit RGB PNG encoding (`pHYs = 17143 px/m`, ~435 DPI for 70 mm × 70 mm) → atomic file commit.
+## Install
+
+Requires Rust 1.80+:
+
+```bash
+cargo install --path .
+```
 
 ## CLI Usage
 
@@ -21,28 +25,28 @@ render-maps render 'https://www.google.com/maps?q=loc:25.1676167,121.4200611' \
   --name 2026-12-07-bali
 ```
 
-Outputs (4 files by default; first 2 when `--no-verify` is passed):
+Writes 4 files by default, or only the first 2 when `--no-verify` is passed:
 
-- `<stem>.svg` — Editable Morandi vector map (`1200×1200`) with `<metadata>` and tail `<g id="landmarks">` / `<g id="markers">`.
-- `<stem>.png` — Print-ready `1200×1200` 24-bit RGB PNG with `pHYs = 17143 px/m` (70 mm × 70 mm @ 435 DPI).
-- `<stem>-osm.png` — Subpixel-aligned OSM raster basemap (`1200×1200`).
-- `<stem>-overlay.png` — 50/50 alignment verification blend of `<stem>.png` and `<stem>-osm.png`.
+- `<stem>.svg` — Editable 1200×1200 muted-color vector map with projection metadata and tail landmarks/markers groups.
+- `<stem>.png` — Print-ready 1200×1200 24-bit RGB PNG at 435 DPI for 70 mm × 70 mm prints.
+- `<stem>-osm.png` — Subpixel-aligned 1200×1200 OSM raster basemap.
+- `<stem>-overlay.png` — 50/50 alignment verification blend of the rendered PNG and OSM basemap.
 
 Flags:
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--out-dir <DIR>` | `.` | Destination directory |
-| `--name <STEM>` | `map-<lat6>-<lon6>-z<zoom>` | Safe filename stem (rejects `/`, `\`, `..`, leading `.`) |
-| `--zoom <14..=16>` | `15` | Web Mercator zoom level |
-| `--no-verify` | `false` | Skip OSM raster fetch; emit only `.svg` and `.png` |
-| `--refresh` | `false` | Re-fetch MVT & OSM tiles and prune stale MVT snapshot dirs |
-| `--force` | `false` | Allow overwriting existing output files |
-| `-v` / `-q` | `INFO` | Diagnostic `DEBUG` logs or `ERROR`-only logs to `stderr` (mutually exclusive) |
+| `--name <STEM>` | `map-<lat6>-<lon6>-z<zoom>` | Safe filename stem; rejects path separators, `..`, and leading dots |
+| `--zoom <14..=16>` | 15 | Web Mercator zoom level |
+| `--no-verify` | false | Skip OSM raster fetch and emit only SVG and PNG |
+| `--refresh` | false | Re-fetch MVT and OSM tiles and prune stale MVT snapshot dirs |
+| `--force` | false | Allow overwriting existing output files |
+| `-v` / `-q` | INFO | Mutually exclusive DEBUG or ERROR-only logs to stderr |
 
-### 2. Re-rasterize an edited SVG (`rasterize`)
+### 2. Re-rasterize an edited SVG
 
-After manually or programmatically editing `<g id="landmarks">` or `<g id="markers">` in `<stem>.svg`, re-render using the exact same locked CJK font:
+After editing the landmarks or markers groups in the generated SVG, re-render using the same locked CJK font:
 
 ```bash
 render-maps rasterize ./maps/2026-12-07-bali.svg \
@@ -51,12 +55,16 @@ render-maps rasterize ./maps/2026-12-07-bali.svg \
   --overlay ./maps/2026-12-07-bali-overlay.png
 ```
 
-`rasterize` enforces strict isolation: SVG files over `10 MB` are rejected, system font fallback is disabled, all generic font families map to `Noto Sans CJK TC`, and external/local `<image href="...">` resolution is disabled.
+Flags: `--out <FILE>` defaults to the SVG path with a PNG extension; `--osm <FILE>` and `--overlay <FILE>` must be paired; `--force`, `-v`, and `-q` work as above.
+
+Rasterization enforces strict isolation: SVG files over 10 MB are rejected, system font fallback is disabled, all generic font families map to Noto Sans CJK TC, and external or local image href resolution is disabled.
 
 ## XDG Cache Layout
 
+Cache root is `$XDG_CACHE_HOME/render-maps/v1/`, falling back to `~/.cache/render-maps/v1/`:
+
 ```text
-$XDG_CACHE_HOME/render-maps/v1/   (falls back to ~/.cache/render-maps/v1/)
+v1/
 ├── mvt/openfreemap/
 │   ├── tilejson.json
 │   └── <version>/<z>/<x>/<y>.pbf
@@ -65,9 +73,9 @@ $XDG_CACHE_HOME/render-maps/v1/   (falls back to ~/.cache/render-maps/v1/)
     └── NotoSansCJKtc-Regular.otf
 ```
 
-## Agent Post-Editing Contract (`<metadata>` & Templates)
+## Agent Post-Editing Contract
 
-Every generated `.svg` embeds EPSG:3857 projection metadata (`schema_version="1"`) within its first ~15 lines:
+Every generated SVG embeds EPSG:3857 projection metadata within its first ~15 lines:
 
 ```xml
 <metadata id="render-maps-meta">
@@ -89,7 +97,7 @@ Every generated `.svg` embeds EPSG:3857 projection metadata (`schema_version="1"
 </metadata>
 ```
 
-To place an extra coordinate `(lat, lon)` onto the `1200×1200` canvas:
+To place an extra latitude and longitude onto the 1200×1200 canvas:
 
 ```text
 n       = tile_size * 2^zoom
@@ -99,7 +107,7 @@ x_px    = world_x - origin_world_x
 y_px    = world_y - origin_world_y
 ```
 
-Append into `<g id="landmarks">` (at file tail, with Material Design Icon inside the circular badge):
+Append into the tail `<g id="landmarks">` group with a Material Design Icon inside the circular badge:
 
 ```xml
 <circle cx="551.7" cy="443.6" r="26" fill="#F5F3EE" stroke="#666560" stroke-width="2.5"/>
@@ -115,11 +123,15 @@ Or append into `<g id="markers">`:
 <circle cx="600.0" cy="600.0" r="10" fill="#B85A4D"/>
 ```
 
-## Verification
+## Architecture
 
-```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo build --release
-```
+- **Pure Rust end-to-end**: No Python, no external rsvg-convert, and no runtime AI parameter tweaking.
+- **Data source**: Fixed [OpenFreeMap](https://tiles.openfreemap.org/planet) OpenMapTiles vector tiles up to zoom 14, with automatic HTTP 404/410 TileJSON snapshot self-heal.
+- **Two-phase async pipeline**:
+  - **Phase 1**: Concurrently fetches the SHA-256 verified NotoSansCJKtc-Regular.otf font, OpenFreeMap MVT tiles at concurrency 4 with cross-tile polygon union and drift-bounded Catmull-Rom smoothing within 2.5 px, and the optional OSM raster basemap at concurrency 2.
+  - **Phase 2**: Runs deterministic single-threaded text shaping and 2D collision placement for up to 6 labels and 3 landmarks, emits the SVG, rasterizes it with resvg into a 24-bit RGB PNG at 435 DPI for 70 mm × 70 mm prints, and commits all output files atomically.
+
+## Roadmap
+
+- Add a `--poi` flag to pick specific map markers and landmarks to display.
+- Improve green-area coloring and reduce polygon fragmentation across parks, forests, and reserves.

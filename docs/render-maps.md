@@ -1,4 +1,4 @@
-# `render-maps`：純 Rust 莫蘭迪生態地圖 CLI 設計文件
+# `render-maps`：純 Rust 低飽和度生態地圖 CLI 設計文件
 
 *   **Author:** Bittern Bites
 *   **Status:** Approved
@@ -8,9 +8,9 @@
 
 ## Overview
 
-`render-maps` 是一個獨立的純 Rust CLI 工具（位於 `/opt/repo/bitternbites/render-maps`），將單一 Google Maps GPS 連結（`https://www.google.com/maps?q=loc:<lat>,<lon>`）一次轉換為風格固定、可重現的莫蘭迪色調正方形地圖（`.svg` 與 `.png`），專供列印在 **7cm × 7cm 相片紙**上貼入個人手帳。
+`render-maps` 是一個獨立的純 Rust CLI 工具（位於 `/opt/repo/bitternbites/render-maps`），將單一 Google Maps GPS 連結（`https://www.google.com/maps?q=loc:<lat>,<lon>`）一次轉換為風格固定、可重現的低飽和度色調正方形地圖（`.svg` 與 `.png`），專供列印在 **7cm × 7cm 相片紙**上貼入個人手帳。
 
-本工具以 OpenFreeMap 的預建向量圖磚（MVT）取代舊版 Python skill（`render-map-2nd`）的 Overpass API、`scipy` 影像處理與外部 `rsvg-convert` 工具鏈，在零執行期 AI 介入下輸出固定樣式並涵蓋大台北內陸與海岸區域。所有圖磚與固定繁體中文字型皆遵循 XDG Base Directory 快取規範，並由純 Rust 柵格化引擎提供獨立 `SVG -> PNG` 重繪閉環。每次產圖預設輸出 `.svg` 與三張正方形 PNG（莫蘭迪渲染圖、原始 OSM 底圖、50/50 疊合圖）供人工核對地理對齊度。
+本工具以 OpenFreeMap 的預建向量圖磚（MVT）取代舊版 Python skill（`render-map-2nd`）的 Overpass API、`scipy` 影像處理與外部 `rsvg-convert` 工具鏈，在零執行期 AI 介入下輸出固定樣式並涵蓋大台北內陸與海岸區域。所有圖磚與固定繁體中文字型皆遵循 XDG Base Directory 快取規範，並由純 Rust 柵格化引擎提供獨立 `SVG -> PNG` 重繪閉環。每次產圖預設輸出 `.svg` 與三張正方形 PNG（低飽和度渲染圖、原始 OSM 底圖、50/50 疊合圖）供人工核對地理對齊度。
 
 ## The Problem
 
@@ -30,14 +30,14 @@
 *   **誤差受限的純向量平滑**：將鋸齒邊緣平滑為柔和曲線，同時將相對於原始 MVT 頂點的總偏移約束於 `2.5 px` 上限內。
 *   **確定性繁體中文字型供給**：首次執行自固定來源下載繁體中文字型並驗證 SHA-256 存入 XDG 快取；排版量測與 PNG 柵格化共用該字型，缺失或校驗失敗即硬報錯、禁止靜默回退系統字型。
 *   **可後編輯 SVG 契約與獨立純 Rust 重繪閉環**：`.svg` 檔頭嵌入版本化投影 `<metadata>`、檔尾保留 `<g id="landmarks">` 與 `<g id="markers">` 群組，並透過 `rasterize` 子命令支援補點後產出一致的列印 PNG（及選用離線疊合驗證圖）。
-*   **預設三張正方形人工驗證圖**：`render` 預設輸出 `.svg` 與三張正方形 PNG（莫蘭迪渲染圖、同視口原始 OSM 底圖、50/50 疊合驗證圖），同時提供 `--no-verify` 避免外部 OSM 光柵圖磚限流卡死核心產圖。
+*   **預設三張正方形人工驗證圖**：`render` 預設輸出 `.svg` 與三張正方形 PNG（低飽和度渲染圖、同視口原始 OSM 底圖、50/50 疊合驗證圖），同時提供 `--no-verify` 避免外部 OSM 光柵圖磚限流卡死核心產圖。
 *   **XDG Base Directory 版本化快取**：所有 MVT 圖磚、OSM 光柵圖磚與字型皆存入 `$XDG_CACHE_HOME/render-maps/v1/`（未設時回退 `~/.cache/render-maps/v1/`），採單檔原子寫入避免中斷損毀快取。
 
 ## Non-Goals
 
 *   **v1 延後的輸入與輸出格式**：不支援 Google Maps 短網址（`maps.app.goo.gl`）、長網址 `@lat,lon` / `!3d!4d`、本機照片 EXIF GPS、GPX 軌跡檔讀取或輸出。
 *   **Overpass API 與自建海岸線／Multipolygon 管線**：不向 Overpass 查詢原始 OSM XML/JSON，也不自行實作 `natural=coastline` 邊界封閉或本地北台灣 `land-polygons` 資料打包。
-*   **執行期外部主題引擎與 AI 微調**：不載入外部客製化 `morandi.theme.json` 或數十項樣式覆寫參數，避免重現逐次微調造成的風格漂移。
+*   **執行期外部主題引擎與 AI 微調**：不載入外部客製化 `muted.theme.json` 或數十項樣式覆寫參數，避免重現逐次微調造成的風格漂移。
 *   **互動式 GUI、Web 服務或內建 SVG 修改器**：不實作預覽視窗、HTTP 伺服器或透過 CLI 修改既有 `.svg` 節點的命令（補點由使用者或 agent 依 `<metadata>` 契約直接編輯 `.svg` 檔案，再呼叫純 Rust 重繪入口）。
 *   **向下相容舊版 `render-map-2nd` 產物**：不讀取或遷移 `/tmp/osm_*` 快取，也不保證解析未含投影 `<metadata>` 的舊版 `.svg`。
 
@@ -54,7 +54,7 @@
 *   **Then**:
     1.  工具首次自動下載鎖定版本的繁體中文字型，驗證 SHA-256 後原子寫入 XDG 字型快取。
     2.  工具抓取對應視口的 MVT 向量圖磚與原始 OSM 光柵圖磚並寫入 XDG 版本化快取。
-    3.  於指定輸出目錄產出 4 個檔案：莫蘭迪 `.svg`、莫蘭迪 `.png`（`1200×1200 px`，PNG `pHYs` 標記 `435 DPI`）、同視口原始 OSM 底圖 `.png`、以及 50/50 疊合驗證 `.png`。
+    3.  於指定輸出目錄產出 4 個檔案：低飽和度 `.svg`、低飽和度 `.png`（`1200×1200 px`，PNG `pHYs` 標記 `435 DPI`）、同視口原始 OSM 底圖 `.png`、以及 50/50 疊合驗證 `.png`。
     4.  使用者檢視 3 張正方形 PNG，確認海岸線／河川／主要道路與原始 OSM 對齊、陸海區分正確、文字採 `42/40 px` 規格且無重疊裁切。
 
 ### CUJ 2: 溫快取重複執行與確定性重現
@@ -187,7 +187,7 @@ flowchart TD
 
 ### 5. OpenMapTiles 分類、跨圖磚拼接與誤差受限平滑
 
-*   **表驅動分類器（`MvtClassifier`）**：將 OpenFreeMap OpenMapTiles 圖層集中對應至固定莫蘭迪繪圖層（由底至頂），所有集合統一使用 `BTreeMap` / `BTreeSet` 並依確定性鍵排序：
+*   **表驅動分類器（`MvtClassifier`）**：將 OpenFreeMap OpenMapTiles 圖層集中對應至固定低飽和度繪圖層（由底至頂），所有集合統一使用 `BTreeMap` / `BTreeSet` 並依確定性鍵排序：
     1.  `background`：陸地底色 `#E8E4DC`（`1200×1200` 矩形）。
     2.  `natural-zones`（位於水體下方，避免自然綠地溢過海岸線或河岸）：
         *   `landcover`：`wood` → 森林 `#B8C7B2`、`grass` → 草地 `#D7DEC7`、`wetland` → 濕地 `#CFD5BD`、`sand` → 沙灘 `#E0D5BC`。
@@ -196,7 +196,7 @@ flowchart TD
         *   `water-areas`：`water` 多邊形填色 `#B4C8D0`。
         *   `waterways`：`waterway` 折線（`river` `10 px`、`canal` `8 px`、`stream` `4 px`，皆 `#B4C8D0`）。
     4.  `roads`：`transportation`（`motorway` `10 px` `#F8F6F1`、`trunk`/`primary` `8 px` `#F5F3EE`、`secondary` `5 px` `#EFECE5`，`stroke-linecap="round"`、`stroke-linejoin="round"`）。
-    5.  `transit`：`transportation`（`class=transit`、`subclass=subway|light_rail`，排除 `service` 軌道；台北高架／地下段於實作前以實測 `z14` 圖磚確認實際分類），以單一固定莫蘭迪軌道色 `#5B8A72`、線寬 `6 px` 繪於道路之上，不輸出站名文字。
+    5.  `transit`：`transportation`（`class=transit`、`subclass=subway|light_rail`，排除 `service` 軌道；台北高架／地下段於實作前以實測 `z14` 圖磚確認實際分類），以單一固定低飽和度軌道色 `#5B8A72`、線寬 `6 px` 繪於道路之上，不輸出站名文字。
     6.  `labels`：`water_name` 與 `place` 中之重要海域／河川／自然地理名稱，解碼階段僅保留位於圖磚內界 `[0, extent)` 之點地物並依正規化名稱去重（保留距視口中心最近者）；語系優先序 `name:zh-Hant` → `name:zh` → `name:zh-Hans` → `name`；字級 **`42 px`**、填色 `#666560`、白色光暈描邊 **`8 px`**（`#F5F3EE`）。
     7.  `landmarks`：`poi`、`mountain_peak` 與具名稱之 `park`（篩選自然保護區、公園、博物館、風景區、觀景台、古蹟、沙灘、山峰；多邊形地標以視口裁切後之內部代表點 `geo::InteriorPoint` 作為點錨點，並依正規化名稱去重），依 `(類別權重, 上游 rank, 距中心距離, 名稱)` 確定性排序；字級 **`40 px`**、光暈 **`8 px`**，搭配圓形地標徽章（`r=26 px`、`fill="#F5F3EE"`、`stroke="#666560"`、`stroke-width="2.5"`、內點 `r=9 px`）。
     8.  `markers`（最上層、位於 SVG 檔尾）：目標定位點（外暈 `r=34 px` `#B85A4D` `fill-opacity="0.22"`、白環 `r=16 px` `#F5F3EE`、實心點 `r=10 px` `#B85A4D`）。
@@ -306,7 +306,7 @@ flowchart TD
 
 *   **Pros**: 7cm × 7cm 畫布留白更單純，避免台北車站等交會區線條擁擠，也避開 OpenMapTiles 缺少北捷各線專屬顏色欄位的落差。
 *   **Cons**: 在缺乏明顯河川或大型公園的台北都會區（如信義區等市區地段），少了捷運路線會顯著降低手帳讀者一眼對應空間方位的能力。
-*   **Reason for Rejection**: 台北都會區手帳定位高度仰賴軌道空間參照；v1 採取折衷方案，保留單一固定莫蘭迪軌道色（`#5B8A72`）且不畫站名，兼顧方位辨識與 7cm 留白可讀性。
+*   **Reason for Rejection**: 台北都會區手帳定位高度仰賴軌道空間參照；v1 採取折衷方案，保留單一固定低飽和度軌道色（`#5B8A72`）且不畫站名，兼顧方位辨識與 7cm 留白可讀性。
 
 ### Alternative 7: v1 同步支援短網址（`maps.app.goo.gl`）、`@lat,lon` / `!3d!4d`、EXIF 與 GPX
 

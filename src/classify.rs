@@ -401,6 +401,256 @@ fn is_minor_utility_water_name(name: &str) -> bool {
     NOISE.iter().any(|pat| name.contains(pat))
 }
 
+fn insert_point_candidate(
+    map: &mut BTreeMap<String, LabelCandidate>,
+    feat: &DecodedFeature,
+    vp: &Viewport,
+    grid: &TileGridSpan,
+    margin: f64,
+    priority: u8,
+    icon: LandmarkIcon,
+) {
+    let IntGeom::Point(gx, gy) = &feat.geom else {
+        return;
+    };
+    let Some(name) = extract_preferred_name(&feat.props) else {
+        return;
+    };
+    let (x, y) = vp.grid_int_to_viewport_px(grid, *gx as f64, *gy as f64);
+    if !in_viewport_box(x, y, margin) {
+        return;
+    }
+    let norm_key = normalize_name_key(&name);
+    insert_dedup_candidate(
+        map,
+        LabelCandidate {
+            name,
+            norm_key,
+            x,
+            y,
+            priority,
+            upstream_rank: parse_rank(&feat.props),
+            dist_to_center_px: dist_to_center(x, y),
+            icon,
+        },
+    );
+}
+
+fn classify_natural_zone(layer: &str, class: &str, subclass: &str) -> Option<NaturalZoneKind> {
+    match layer {
+        "landcover" => match class {
+            "wood" => Some(NaturalZoneKind::Forest),
+            "grass" => match subclass {
+                "park" | "garden" | "recreation_ground" | "village_green" => {
+                    Some(NaturalZoneKind::Park)
+                }
+                "" | "grass" | "grassland" | "meadow" | "heath" | "scrub" | "shrubbery" => {
+                    Some(NaturalZoneKind::Grassland)
+                }
+                _ => None,
+            },
+            "wetland" => Some(NaturalZoneKind::Wetland),
+            "sand" => Some(NaturalZoneKind::Beach),
+            _ => None,
+        },
+        "landuse" => match class {
+            "park" | "cemetery" | "garden" | "recreation_ground" | "village_green" => {
+                Some(NaturalZoneKind::Park)
+            }
+            "grass" => Some(NaturalZoneKind::Grassland),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn classify_park(
+    feat: &DecodedFeature,
+    vp: &Viewport,
+    grid: &TileGridSpan,
+    out: &mut ClassifiedFeatures,
+    landmark_dedup: &mut BTreeMap<String, LabelCandidate>,
+) {
+    match &feat.geom {
+        IntGeom::Polygons(polys) => {
+            push_polygons(
+                out.natural_zones
+                    .entry(NaturalZoneKind::Reserve)
+                    .or_default(),
+                feat.rel_tx,
+                feat.rel_ty,
+                polys,
+            );
+            if let Some(name) = extract_preferred_name(&feat.props) {
+                let norm_key = normalize_name_key(&name);
+                let rank = parse_rank(&feat.props);
+                for (ext, ints) in polys {
+                    if let Some((x, y)) = polygon_viewport_anchor(vp, grid, ext, ints) {
+                        insert_dedup_candidate(
+                            landmark_dedup,
+                            LabelCandidate {
+                                name: name.clone(),
+                                norm_key: norm_key.clone(),
+                                x,
+                                y,
+                                // Polygon-synthesized anchors sit below explicit Point labels
+                                // so regional reserves do not displace local reserves inside the viewport.
+                                priority: 3,
+                                upstream_rank: rank,
+                                dist_to_center_px: dist_to_center(x, y),
+                                icon: LandmarkIcon::Park,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        IntGeom::Point(_, _) => {
+            insert_point_candidate(landmark_dedup, feat, vp, grid, 8.0, 1, LandmarkIcon::Park);
+        }
+        _ => {}
+    }
+}
+
+fn classify_transportation(
+    feat: &DecodedFeature,
+    class: &str,
+    subclass: &str,
+    brunnel: &str,
+    out: &mut ClassifiedFeatures,
+) {
+    let IntGeom::Lines(lines) = &feat.geom else {
+        return;
+    };
+    let has_service = !prop_str(&feat.props, "service").is_empty();
+    let is_ramp = matches!(prop_str(&feat.props, "ramp"), "1" | "true");
+
+    // Transit: MRT / LRT (includes elevated bridges and underground tunnels, excludes rail yards/sidings)
+    let is_transit = !has_service
+        && matches!(class, "transit" | "rail")
+        && matches!(subclass, "subway" | "light_rail");
+
+    if is_transit {
+        push_lines(
+            &mut out.transit,
+            feat.rel_tx,
+            feat.rel_ty,
+            LineStitchKey {
+                layer: feat.layer.clone(),
+                class: class.to_string(),
+                subclass: subclass.to_string(),
+                // Ignore tunnel/bridge splits so continuous MRT tracks stitch cleanly.
+                brunnel: String::new(),
+            },
+            lines,
+        );
+    } else if !has_service && !is_ramp && !is_tunnel(&feat.props) {
+        let road_kind = match class {
+            "secondary" => Some(RoadKind::Secondary),
+            "primary" => Some(RoadKind::Primary),
+            "trunk" => Some(RoadKind::Trunk),
+            "motorway" => Some(RoadKind::Motorway),
+            _ => None,
+        };
+        if let Some(rk) = road_kind {
+            push_lines(
+                out.roads.entry(rk).or_default(),
+                feat.rel_tx,
+                feat.rel_ty,
+                LineStitchKey {
+                    layer: feat.layer.clone(),
+                    class: class.to_string(),
+                    subclass: subclass.to_string(),
+                    brunnel: brunnel.to_string(),
+                },
+                lines,
+            );
+        }
+    }
+}
+
+fn classify_water_name(
+    feat: &DecodedFeature,
+    class: &str,
+    vp: &Viewport,
+    grid: &TileGridSpan,
+    label_dedup: &mut BTreeMap<String, LabelCandidate>,
+) {
+    let rank = parse_rank(&feat.props);
+    let prio = match class {
+        "ocean" | "sea" | "bay" => Some(1),
+        "river" => Some(2),
+        // Only label prominent ranked lakes/reservoirs; skip unranked local ponds.
+        "lake" if rank <= 2 => Some(3),
+        _ => None,
+    };
+    let Some(priority) = prio else { return };
+    let Some(name) = extract_preferred_name(&feat.props) else {
+        return;
+    };
+    if is_minor_utility_water_name(&name) {
+        return;
+    }
+    let anchor = match &feat.geom {
+        IntGeom::Point(gx, gy) => {
+            let (x, y) = vp.grid_int_to_viewport_px(grid, *gx as f64, *gy as f64);
+            in_viewport_box(x, y, 24.0).then_some((x, y))
+        }
+        IntGeom::Lines(lines) => line_viewport_anchor(vp, grid, lines),
+        _ => None,
+    };
+    if let Some((x, y)) = anchor {
+        let norm_key = normalize_name_key(&name);
+        insert_dedup_candidate(
+            label_dedup,
+            LabelCandidate {
+                name,
+                norm_key,
+                x,
+                y,
+                priority,
+                upstream_rank: rank,
+                dist_to_center_px: dist_to_center(x, y),
+                icon: LandmarkIcon::Place,
+            },
+        );
+    }
+}
+
+fn classify_poi(
+    feat: &DecodedFeature,
+    class: &str,
+    subclass: &str,
+    vp: &Viewport,
+    grid: &TileGridSpan,
+    landmark_dedup: &mut BTreeMap<String, LabelCandidate>,
+) {
+    let rank = parse_rank(&feat.props);
+    let prio_and_icon = match (class, subclass) {
+        ("nature_reserve", _) => Some((1, LandmarkIcon::Park)),
+        // Major cultural, ecological, and civic destinations
+        ("museum", _) if rank <= 20 => Some((2, LandmarkIcon::Museum)),
+        ("zoo", _) => Some((2, LandmarkIcon::Park)),
+        ("park", "park") if rank <= 6 => Some((2, LandmarkIcon::Park)),
+        // Notable coastal/scenic landmarks & historic sites
+        ("beach", _) => Some((3, LandmarkIcon::Park)),
+        ("harbor", _) if rank <= 5 => Some((3, LandmarkIcon::Harbor)),
+        ("monument", _) | ("castle", _) if rank <= 10 => Some((3, LandmarkIcon::Museum)),
+        ("attraction", "attraction") if rank <= 10 => Some((3, LandmarkIcon::Place)),
+        // Commercial centers, secondary attractions & museums
+        ("shop", "mall") if rank <= 28 => Some((4, LandmarkIcon::Shopping)),
+        ("museum", _) => Some((4, LandmarkIcon::Museum)),
+        ("attraction", _) | ("viewpoint", _) => Some((4, LandmarkIcon::Place)),
+        ("grocery", "department_store") => Some((4, LandmarkIcon::Shopping)),
+        ("park", "park") => Some((5, LandmarkIcon::Park)),
+        ("stadium", _) => Some((5, LandmarkIcon::Place)),
+        _ => None,
+    };
+    if let Some((priority, icon)) = prio_and_icon {
+        insert_point_candidate(landmark_dedup, feat, vp, grid, 24.0, priority, icon);
+    }
+}
+
 /// Classify decoded MVT features into fixed muted-color map layers, deduplicating and sorting
 /// labels and landmarks deterministically.
 pub fn classify_features(
@@ -425,108 +675,19 @@ pub fn classify_features(
         let brunnel = prop_str(&feat.props, "brunnel");
 
         match layer {
-            "landcover" => {
-                if let IntGeom::Polygons(polys) = &feat.geom {
-                    let kind = match class {
-                        "wood" => Some(NaturalZoneKind::Forest),
-                        "grass" => match subclass {
-                            "park" | "garden" | "recreation_ground" | "village_green" => {
-                                Some(NaturalZoneKind::Park)
-                            }
-                            "" | "grass" | "grassland" | "meadow" | "heath" | "scrub"
-                            | "shrubbery" => Some(NaturalZoneKind::Grassland),
-                            _ => None,
-                        },
-                        "wetland" => Some(NaturalZoneKind::Wetland),
-                        "sand" => Some(NaturalZoneKind::Beach),
-                        _ => None,
-                    };
-                    if let Some(k) = kind {
-                        push_polygons(
-                            out.natural_zones.entry(k).or_default(),
-                            feat.rel_tx,
-                            feat.rel_ty,
-                            polys,
-                        );
-                    }
-                }
-            }
-            "landuse" => {
-                if let IntGeom::Polygons(polys) = &feat.geom {
-                    let kind = match class {
-                        "park" | "cemetery" | "garden" | "recreation_ground" | "village_green" => {
-                            Some(NaturalZoneKind::Park)
-                        }
-                        "grass" => Some(NaturalZoneKind::Grassland),
-                        _ => None,
-                    };
-                    if let Some(k) = kind {
-                        push_polygons(
-                            out.natural_zones.entry(k).or_default(),
-                            feat.rel_tx,
-                            feat.rel_ty,
-                            polys,
-                        );
-                    }
-                }
-            }
-            "park" => match &feat.geom {
-                IntGeom::Polygons(polys) => {
+            "landcover" | "landuse" => {
+                if let (IntGeom::Polygons(polys), Some(kind)) =
+                    (&feat.geom, classify_natural_zone(layer, class, subclass))
+                {
                     push_polygons(
-                        out.natural_zones
-                            .entry(NaturalZoneKind::Reserve)
-                            .or_default(),
+                        out.natural_zones.entry(kind).or_default(),
                         feat.rel_tx,
                         feat.rel_ty,
                         polys,
                     );
-                    if let Some(name) = extract_preferred_name(&feat.props) {
-                        let norm_key = normalize_name_key(&name);
-                        let rank = parse_rank(&feat.props);
-                        for (ext, ints) in polys {
-                            if let Some((x, y)) = polygon_viewport_anchor(vp, grid, ext, ints) {
-                                insert_dedup_candidate(
-                                    &mut landmark_dedup,
-                                    LabelCandidate {
-                                        name: name.clone(),
-                                        norm_key: norm_key.clone(),
-                                        x,
-                                        y,
-                                        // Polygon-synthesized anchors sit below explicit Point labels
-                                        // so regional reserves do not displace local reserves inside the viewport.
-                                        priority: 3,
-                                        upstream_rank: rank,
-                                        dist_to_center_px: dist_to_center(x, y),
-                                        icon: LandmarkIcon::Park,
-                                    },
-                                );
-                            }
-                        }
-                    }
                 }
-                IntGeom::Point(gx, gy) => {
-                    if let Some(name) = extract_preferred_name(&feat.props) {
-                        let (x, y) = vp.grid_int_to_viewport_px(grid, *gx as f64, *gy as f64);
-                        if in_viewport_box(x, y, 8.0) {
-                            let norm_key = normalize_name_key(&name);
-                            insert_dedup_candidate(
-                                &mut landmark_dedup,
-                                LabelCandidate {
-                                    name,
-                                    norm_key,
-                                    x,
-                                    y,
-                                    priority: 1,
-                                    upstream_rank: parse_rank(&feat.props),
-                                    dist_to_center_px: dist_to_center(x, y),
-                                    icon: LandmarkIcon::Park,
-                                },
-                            );
-                        }
-                    }
-                }
-                _ => {}
-            },
+            }
+            "park" => classify_park(feat, vp, grid, &mut out, &mut landmark_dedup),
             "water" => {
                 if !is_intermittent(&feat.props)
                     && !is_tunnel(&feat.props)
@@ -538,152 +699,34 @@ pub fn classify_features(
                 }
             }
             "waterway" => {
-                if !is_intermittent(&feat.props) && !is_tunnel(&feat.props) {
+                if !is_intermittent(&feat.props) && !is_tunnel(&feat.props) && class == "river" {
                     if let IntGeom::Lines(lines) = &feat.geom {
-                        // Drop minor hillside `stream` gullies and small tributaries; keep only major trunk rivers.
-                        if class == "river" {
-                            let seg_len = polyline_viewport_length(vp, grid, lines);
-                            let name_opt = extract_preferred_name(&feat.props);
-                            let key_name = name_opt
-                                .as_deref()
-                                .map(normalize_name_key)
-                                .unwrap_or_else(|| "__unnamed__".to_string());
-                            *river_lengths.entry(key_name.clone()).or_default() += seg_len;
-                            push_lines(
-                                river_lines_by_name.entry(key_name.clone()).or_default(),
-                                feat.rel_tx,
-                                feat.rel_ty,
-                                LineStitchKey {
-                                    layer: layer.to_string(),
-                                    class: class.to_string(),
-                                    subclass: subclass.to_string(),
-                                    brunnel: brunnel.to_string(),
-                                },
-                                lines,
-                            );
-                            if let Some(name) = name_opt {
-                                if let Some((x, y)) = line_viewport_anchor(vp, grid, lines) {
-                                    insert_dedup_candidate(
-                                        &mut river_candidates,
-                                        LabelCandidate {
-                                            name,
-                                            norm_key: key_name,
-                                            x,
-                                            y,
-                                            priority: 2,
-                                            upstream_rank: parse_rank(&feat.props),
-                                            dist_to_center_px: dist_to_center(x, y),
-                                            icon: LandmarkIcon::Place,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            "transportation" => {
-                if let IntGeom::Lines(lines) = &feat.geom {
-                    let has_service = !prop_str(&feat.props, "service").is_empty();
-                    let is_ramp = matches!(prop_str(&feat.props, "ramp"), "1" | "true");
-
-                    // Transit: MRT / LRT (includes elevated bridges and underground tunnels, excludes rail yards/sidings)
-                    let is_transit = !has_service
-                        && ((class == "transit" && matches!(subclass, "subway" | "light_rail"))
-                            || (class == "rail" && matches!(subclass, "subway" | "light_rail")));
-
-                    if is_transit {
+                        let seg_len = polyline_viewport_length(vp, grid, lines);
+                        let name_opt = extract_preferred_name(&feat.props);
+                        let key_name = name_opt
+                            .as_deref()
+                            .map(normalize_name_key)
+                            .unwrap_or_else(|| "__unnamed__".to_string());
+                        *river_lengths.entry(key_name.clone()).or_default() += seg_len;
                         push_lines(
-                            &mut out.transit,
+                            river_lines_by_name.entry(key_name.clone()).or_default(),
                             feat.rel_tx,
                             feat.rel_ty,
                             LineStitchKey {
                                 layer: layer.to_string(),
                                 class: class.to_string(),
                                 subclass: subclass.to_string(),
-                                // Ignore tunnel/bridge splits so continuous MRT tracks stitch cleanly.
-                                brunnel: String::new(),
+                                brunnel: brunnel.to_string(),
                             },
                             lines,
                         );
-                    } else if !has_service && !is_ramp && !is_tunnel(&feat.props) {
-                        let road_kind = match class {
-                            "secondary" => Some(RoadKind::Secondary),
-                            "primary" => Some(RoadKind::Primary),
-                            "trunk" => Some(RoadKind::Trunk),
-                            "motorway" => Some(RoadKind::Motorway),
-                            _ => None,
-                        };
-                        if let Some(rk) = road_kind {
-                            push_lines(
-                                out.roads.entry(rk).or_default(),
-                                feat.rel_tx,
-                                feat.rel_ty,
-                                LineStitchKey {
-                                    layer: layer.to_string(),
-                                    class: class.to_string(),
-                                    subclass: subclass.to_string(),
-                                    brunnel: brunnel.to_string(),
-                                },
-                                lines,
-                            );
-                        }
-                    }
-                }
-            }
-            "water_name" => {
-                let rank = parse_rank(&feat.props);
-                let prio = match class {
-                    "ocean" | "sea" | "bay" => Some(1),
-                    "river" => Some(2),
-                    // Only label prominent ranked lakes/reservoirs; skip unranked local ponds.
-                    "lake" if rank <= 2 => Some(3),
-                    _ => None,
-                };
-                if let Some(priority) = prio {
-                    if let Some(name) = extract_preferred_name(&feat.props) {
-                        if !is_minor_utility_water_name(&name) {
-                            let anchor = match &feat.geom {
-                                IntGeom::Point(gx, gy) => {
-                                    let (x, y) =
-                                        vp.grid_int_to_viewport_px(grid, *gx as f64, *gy as f64);
-                                    in_viewport_box(x, y, 24.0).then_some((x, y))
-                                }
-                                IntGeom::Lines(lines) => line_viewport_anchor(vp, grid, lines),
-                                _ => None,
-                            };
-                            if let Some((x, y)) = anchor {
-                                let norm_key = normalize_name_key(&name);
+                        if let Some(name) = name_opt {
+                            if let Some((x, y)) = line_viewport_anchor(vp, grid, lines) {
                                 insert_dedup_candidate(
-                                    &mut label_dedup,
+                                    &mut river_candidates,
                                     LabelCandidate {
                                         name,
-                                        norm_key,
-                                        x,
-                                        y,
-                                        priority,
-                                        upstream_rank: parse_rank(&feat.props),
-                                        dist_to_center_px: dist_to_center(x, y),
-                                        icon: LandmarkIcon::Place,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            "place" => {
-                if matches!(class, "island" | "archipelago" | "sea" | "ocean" | "bay") {
-                    if let IntGeom::Point(gx, gy) = &feat.geom {
-                        if let Some(name) = extract_preferred_name(&feat.props) {
-                            let (x, y) = vp.grid_int_to_viewport_px(grid, *gx as f64, *gy as f64);
-                            if in_viewport_box(x, y, 24.0) {
-                                let norm_key = normalize_name_key(&name);
-                                insert_dedup_candidate(
-                                    &mut label_dedup,
-                                    LabelCandidate {
-                                        name,
-                                        norm_key,
+                                        norm_key: key_name,
                                         x,
                                         y,
                                         priority: 2,
@@ -697,81 +740,31 @@ pub fn classify_features(
                     }
                 }
             }
-            "mountain_peak" => {
-                if class == "peak" {
-                    if let IntGeom::Point(gx, gy) = &feat.geom {
-                        if let Some(name) = extract_preferred_name(&feat.props) {
-                            let (x, y) = vp.grid_int_to_viewport_px(grid, *gx as f64, *gy as f64);
-                            if in_viewport_box(x, y, 24.0) {
-                                let norm_key = normalize_name_key(&name);
-                                insert_dedup_candidate(
-                                    &mut landmark_dedup,
-                                    LabelCandidate {
-                                        name,
-                                        norm_key,
-                                        x,
-                                        y,
-                                        priority: 3,
-                                        upstream_rank: parse_rank(&feat.props),
-                                        dist_to_center_px: dist_to_center(x, y),
-                                        icon: LandmarkIcon::Peak,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
+            "transportation" => classify_transportation(feat, class, subclass, brunnel, &mut out),
+            "water_name" => classify_water_name(feat, class, vp, grid, &mut label_dedup),
+            "place" if matches!(class, "island" | "archipelago" | "sea" | "ocean" | "bay") => {
+                insert_point_candidate(
+                    &mut label_dedup,
+                    feat,
+                    vp,
+                    grid,
+                    24.0,
+                    2,
+                    LandmarkIcon::Place,
+                );
             }
-            "poi" => {
-                if let IntGeom::Point(gx, gy) = &feat.geom {
-                    let rank = parse_rank(&feat.props);
-                    let prio_and_icon = match (class, subclass) {
-                        ("nature_reserve", _) => Some((1, LandmarkIcon::Park)),
-                        // Major cultural, ecological, and civic destinations
-                        ("museum", _) if rank <= 20 => Some((2, LandmarkIcon::Museum)),
-                        ("zoo", _) => Some((2, LandmarkIcon::Park)),
-                        ("park", "park") if rank <= 6 => Some((2, LandmarkIcon::Park)),
-                        // Notable coastal/scenic landmarks & historic sites
-                        ("beach", _) => Some((3, LandmarkIcon::Park)),
-                        ("harbor", _) if rank <= 5 => Some((3, LandmarkIcon::Harbor)),
-                        ("monument", _) | ("castle", _) if rank <= 10 => {
-                            Some((3, LandmarkIcon::Museum))
-                        }
-                        ("attraction", "attraction") if rank <= 10 => {
-                            Some((3, LandmarkIcon::Place))
-                        }
-                        // Commercial centers, secondary attractions & museums
-                        ("shop", "mall") if rank <= 28 => Some((4, LandmarkIcon::Shopping)),
-                        ("museum", _) => Some((4, LandmarkIcon::Museum)),
-                        ("attraction", _) | ("viewpoint", _) => Some((4, LandmarkIcon::Place)),
-                        ("grocery", "department_store") => Some((4, LandmarkIcon::Shopping)),
-                        ("park", "park") => Some((5, LandmarkIcon::Park)),
-                        ("stadium", _) => Some((5, LandmarkIcon::Place)),
-                        _ => None,
-                    };
-                    if let Some((priority, icon)) = prio_and_icon {
-                        if let Some(name) = extract_preferred_name(&feat.props) {
-                            let (x, y) = vp.grid_int_to_viewport_px(grid, *gx as f64, *gy as f64);
-                            if in_viewport_box(x, y, 24.0) {
-                                let norm_key = normalize_name_key(&name);
-                                insert_dedup_candidate(
-                                    &mut landmark_dedup,
-                                    LabelCandidate {
-                                        name,
-                                        norm_key,
-                                        x,
-                                        y,
-                                        priority,
-                                        upstream_rank: rank,
-                                        dist_to_center_px: dist_to_center(x, y),
-                                        icon,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
+            "mountain_peak" if class == "peak" => {
+                insert_point_candidate(
+                    &mut landmark_dedup,
+                    feat,
+                    vp,
+                    grid,
+                    24.0,
+                    3,
+                    LandmarkIcon::Peak,
+                );
             }
+            "poi" => classify_poi(feat, class, subclass, vp, grid, &mut landmark_dedup),
             _ => {}
         }
     }
@@ -793,7 +786,6 @@ pub fn classify_features(
         }
     }
 
-    // Ensure `NORM_EXTENT` constant is referenced consistently if needed in tests.
     let _ = NORM_EXTENT;
 
     out.labels = sort_labels(label_dedup);
@@ -831,14 +823,12 @@ mod tests {
         let grid = vp.mvt_grid(128.0);
         // Find integer grid coordinates near center (600, 600)
         let center_tile = grid.tiles[grid.tiles.len() / 2];
-        let (rx, ry, tile) = (center_tile.0, center_tile.1, center_tile.2);
+        let (rx, ry) = (center_tile.0, center_tile.1);
         let make_poi =
             |name: &str, class: &str, subclass: &str, rank: &str, dx: i32| DecodedFeature {
-                tile,
                 rel_tx: rx,
                 rel_ty: ry,
                 layer: "poi".into(),
-                feature_idx: 0,
                 props: BTreeMap::from([
                     ("name:zh-Hant".into(), name.into()),
                     ("class".into(), class.into()),

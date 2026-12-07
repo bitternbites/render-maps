@@ -38,11 +38,9 @@ pub enum IntGeom {
 
 #[derive(Debug, Clone)]
 pub struct DecodedFeature {
-    pub tile: TileCoord,
     pub rel_tx: i32,
     pub rel_ty: i32,
     pub layer: String,
-    pub feature_idx: usize,
     pub props: BTreeMap<String, String>,
     pub geom: IntGeom,
 }
@@ -267,7 +265,7 @@ pub fn decode_mvt_grid(
                 }
             })?;
 
-            for (feature_idx, feat) in features.into_iter().enumerate() {
+            for feat in features {
                 let Some(geom) = convert_geom(&feat.geometry, extent, rel_tx, rel_ty) else {
                     continue;
                 };
@@ -281,11 +279,9 @@ pub fn decode_mvt_grid(
                     }
                 }
                 out.push(DecodedFeature {
-                    tile,
                     rel_tx,
                     rel_ty,
                     layer: layer_meta.name.clone(),
-                    feature_idx,
                     props,
                     geom,
                 });

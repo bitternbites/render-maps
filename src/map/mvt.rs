@@ -7,7 +7,7 @@ use mvt_reader::feature::Value;
 use mvt_reader::Reader;
 
 use crate::error::RenderError;
-use crate::projection::{TileCoord, TileGridSpan};
+use crate::map::projection::{TileCoord, TileGridSpan};
 use crate::style::NORM_EXTENT;
 
 pub const TARGET_LAYERS: &[&str] = &[

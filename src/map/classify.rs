@@ -7,8 +7,8 @@ use i_overlay::core::overlay::{Overlay, ShapeType};
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::i_float::int::point::IntPoint;
 
-use crate::mvt::{DecodedFeature, IntGeom, IntPolygon, IntRing};
-use crate::projection::{TileGridSpan, Viewport};
+use crate::map::mvt::{DecodedFeature, IntGeom, IntPolygon, IntRing};
+use crate::map::projection::{TileGridSpan, Viewport};
 use crate::style::{CANVAS_PX, NORM_EXTENT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -796,8 +796,8 @@ pub fn classify_features(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::Coord;
-    use crate::projection::TileCoord;
+    use crate::io::input::Coord;
+    use crate::map::projection::TileCoord;
 
     #[test]
     fn normalizes_and_selects_traditional_chinese_first() {

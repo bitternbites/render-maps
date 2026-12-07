@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use crate::classify::{LandmarkIcon, NaturalZoneKind, RoadKind, WaterwayKind};
-use crate::geometry::{PathSegment, ProcessedGeometry, SmoothPath, SmoothPolygon};
-use crate::layout::{LayoutResult, TextAnchor};
-use crate::projection::Viewport;
+use crate::map::classify::{LandmarkIcon, NaturalZoneKind, RoadKind, WaterwayKind};
+use crate::map::geometry::{PathSegment, ProcessedGeometry, SmoothPath, SmoothPolygon};
+use crate::map::layout::{LayoutResult, TextAnchor};
+use crate::map::projection::Viewport;
 use crate::style::{
     ACCENT, BEACH, BEACH_DOTS, CANVAS_PX, DPI_LABEL, FONT_FAMILY, FOREST, FOREST_PATTERN,
     GRASSLAND, GRASSLAND_PATTERN, LABEL_FONT_PX, LAND, LANDMARK_BADGE_R, LANDMARK_BADGE_STROKE,
@@ -407,8 +407,8 @@ pub fn emit_svg(vp: &Viewport, geom: &ProcessedGeometry, layout: &LayoutResult) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::Coord;
-    use crate::layout::PlacedLandmark;
+    use crate::io::input::Coord;
+    use crate::map::layout::PlacedLandmark;
 
     #[test]
     fn xml_escapes_all_five_entities() {

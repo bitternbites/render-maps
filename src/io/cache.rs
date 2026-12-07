@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::RenderError;
-use crate::projection::TileCoord;
+use crate::map::projection::TileCoord;
 use crate::style::FONT_FILENAME;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);

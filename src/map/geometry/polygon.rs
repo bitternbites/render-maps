@@ -3,8 +3,8 @@ use i_overlay::core::overlay::{Overlay, ShapeType};
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::i_float::int::point::IntPoint;
 
-use crate::classify::TilePolygon;
-use crate::projection::{TileGridSpan, Viewport};
+use crate::map::classify::TilePolygon;
+use crate::map::projection::{TileGridSpan, Viewport};
 use crate::style::NORM_EXTENT;
 
 use super::smooth::smooth_closed_ring;

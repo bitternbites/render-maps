@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use crate::error::RenderError;
-use crate::projection::{TileCoord, TileGridSpan};
+use crate::map::projection::{TileCoord, TileGridSpan};
 use crate::style::{CANVAS_PX, LAND_RGB};
 
 /// Decode any valid PNG (palette/indexed, grayscale, RGB, or RGBA) into 24-bit RGB `(width, height, rgb)`.

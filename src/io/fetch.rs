@@ -10,13 +10,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::cache::{CacheStore, StagedTempFile};
 use crate::error::RenderError;
-use crate::projection::TileCoord;
+use crate::io::cache::{CacheStore, StagedTempFile};
+use crate::map::projection::TileCoord;
+use crate::render::verify::decode_png_to_rgb;
 use crate::style::{
     FONT_SHA256, FONT_URL, OPENFREEMAP_TILEJSON_URL, OSM_TILE_URL_TEMPLATE, USER_AGENT,
 };
-use crate::verify::decode_png_to_rgb;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);

@@ -1,16 +1,8 @@
-pub mod cache;
-pub(crate) mod classify;
 pub mod error;
-pub mod fetch;
-pub mod geometry;
-pub mod input;
-pub mod layout;
-pub(crate) mod mvt;
-pub mod projection;
-pub mod rasterize;
+pub mod io;
+pub mod map;
+pub mod render;
 pub mod style;
-pub(crate) mod svg_emit;
-pub mod verify;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,19 +10,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::cache::{CacheStore, StagedTempFile};
-use crate::classify::{classify_features, ClassifiedFeatures};
 use crate::error::RenderError;
-use crate::fetch::{load_cached_font, CacheStats, Fetcher};
-use crate::geometry::{build_geometry, DriftMetrics, ProcessedGeometry};
-use crate::input::{default_stem, parse_google_maps_url, validate_stem, Coord};
-use crate::layout::{CollisionPlacer, LayoutResult, TextMeasurer};
-use crate::mvt::decode_mvt_grid;
-use crate::projection::{TileCoord, Viewport};
-use crate::rasterize::{encode_png_with_phys, rasterize_svg_to_rgb, read_svg_bounded};
+use crate::io::cache::{CacheStore, StagedTempFile};
+use crate::io::fetch::{load_cached_font, CacheStats, Fetcher};
+use crate::io::input::{default_stem, parse_google_maps_url, validate_stem, Coord};
+use crate::map::classify::{classify_features, ClassifiedFeatures};
+use crate::map::geometry::{build_geometry, DriftMetrics, ProcessedGeometry};
+use crate::map::layout::{CollisionPlacer, LayoutResult, TextMeasurer};
+use crate::map::mvt::decode_mvt_grid;
+use crate::map::projection::{TileCoord, Viewport};
+use crate::render::rasterize::{encode_png_with_phys, rasterize_svg_to_rgb, read_svg_bounded};
+use crate::render::svg_emit::emit_svg;
+use crate::render::verify::{blend_overlay_50_50, build_osm_basemap_rgb, decode_png_to_rgb};
 use crate::style::{CANVAS_PX, FONT_SHA256, MAX_ZOOM, MIN_ZOOM, MVT_MARGIN_PX, PNG_PHYS_PPM};
-use crate::svg_emit::emit_svg;
-use crate::verify::{blend_overlay_50_50, build_osm_basemap_rgb, decode_png_to_rgb};
 
 /// Controls where `run_render_with` and `run_rasterize_with` obtain the locked CJK font bytes.
 #[derive(Debug, Clone, Copy)]

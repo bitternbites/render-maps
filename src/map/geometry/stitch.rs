@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use crate::classify::{LineStitchKey, TileLine};
-use crate::projection::{TileGridSpan, Viewport};
+use crate::map::classify::{LineStitchKey, TileLine};
+use crate::map::projection::{TileGridSpan, Viewport};
 use crate::style::NORM_EXTENT;
 
 use super::{STITCH_COS_LIMIT, STITCH_DIST_PX};

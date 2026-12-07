@@ -1,6 +1,6 @@
 use std::f64::consts::PI;
 
-use crate::input::Coord;
+use crate::io::input::Coord;
 use crate::style::{CANVAS_PX, MAX_MVT_ZOOM, NORM_EXTENT, TILE_SIZE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

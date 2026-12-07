@@ -9,16 +9,16 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use render_maps::cache::CacheStore;
 use render_maps::error::RenderError;
-use render_maps::fetch::{sha256_hex, Fetcher};
-use render_maps::input::{parse_google_maps_url, validate_stem, Coord};
-use render_maps::projection::{latlon_to_world_px, TileCoord, Viewport};
-use render_maps::rasterize::{encode_png_with_phys, rasterize_svg_to_rgb};
+use render_maps::io::cache::CacheStore;
+use render_maps::io::fetch::{sha256_hex, Fetcher};
+use render_maps::io::input::{parse_google_maps_url, validate_stem, Coord};
+use render_maps::map::projection::{latlon_to_world_px, TileCoord, Viewport};
+use render_maps::render::rasterize::{encode_png_with_phys, rasterize_svg_to_rgb};
+use render_maps::render::verify::decode_png_to_rgb;
 use render_maps::style::{
     CANVAS_PX, MAX_SMOOTH_DRIFT_PX, MAX_SVG_BYTES, MVT_MARGIN_PX, PNG_PHYS_PPM,
 };
-use render_maps::verify::decode_png_to_rgb;
 use render_maps::{
     rasterize_with_font, render_from_tiles, run_rasterize_with, run_render_with, FontSource,
     RasterizeArgs, RenderArgs,

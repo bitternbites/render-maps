@@ -1,5 +1,5 @@
-use crate::classify::{LabelCandidate, LandmarkIcon};
 use crate::error::RenderError;
+use crate::map::classify::{LabelCandidate, LandmarkIcon};
 use crate::style::{
     CANVAS_PX, LABEL_FONT_PX, LANDMARK_BADGE_R, LANDMARK_FONT_PX, LANDMARK_LABEL_GAP,
     MARKER_HALO_R, MAX_LABELS, MAX_LANDMARKS, SAFE_EDGE_PX, TEXT_HALO_PAD,

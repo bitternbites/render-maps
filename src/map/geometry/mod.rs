@@ -5,8 +5,8 @@ mod transit;
 
 use std::collections::BTreeMap;
 
-use crate::classify::{ClassifiedFeatures, NaturalZoneKind, RoadKind, TileLine, WaterwayKind};
-use crate::projection::{TileGridSpan, Viewport};
+use crate::map::classify::{ClassifiedFeatures, NaturalZoneKind, RoadKind, TileLine, WaterwayKind};
+use crate::map::projection::{TileGridSpan, Viewport};
 use crate::style::{
     CANVAS_PX, CLIP_MARGIN_PX, MIN_NATURAL_AREA_PX2, MIN_WATER_AREA_PX2, RDP_HARD_EPS_PX,
     RDP_NATURAL_EPS_PX,
@@ -183,8 +183,8 @@ pub fn build_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::classify::{LineStitchKey, TilePolygon};
-    use crate::input::Coord;
+    use crate::io::input::Coord;
+    use crate::map::classify::{LineStitchKey, TilePolygon};
     use crate::style::MAX_SMOOTH_DRIFT_PX;
 
     #[test]

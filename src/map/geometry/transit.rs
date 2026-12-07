@@ -1,5 +1,5 @@
-use crate::classify::TileLine;
-use crate::projection::{TileGridSpan, Viewport};
+use crate::map::classify::TileLine;
+use crate::map::projection::{TileGridSpan, Viewport};
 
 use super::smooth::rdp_straight_polyline;
 use super::stitch::{clip_polyline_to_box, stitch_tile_lines, unit_vec};

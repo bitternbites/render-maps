@@ -1,0 +1,614 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Read;
+use std::sync::Arc;
+use std::time::Duration;
+
+use flate2::read::GzDecoder;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::cache::{CacheStore, StagedTempFile};
+use crate::error::RenderError;
+use crate::projection::TileCoord;
+use crate::style::{FONT_SHA256, FONT_URL, OPENFREEMAP_TILEJSON_URL};
+use crate::verify::decode_png_to_rgb;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_RETRIES: usize = 3;
+const OPENFREEMAP_CONCURRENCY: usize = 4;
+const OSMF_CONCURRENCY: usize = 2;
+const DEFAULT_OSM_TILE_TEMPLATE: &str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CacheStats {
+    pub hits: usize,
+    pub misses: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct TileJsonDoc {
+    tiles: Vec<String>,
+}
+
+enum HttpOutcome {
+    Ok(Vec<u8>),
+    NotFound(u16),
+}
+
+#[derive(Clone)]
+pub struct Fetcher {
+    client: reqwest::Client,
+    openfreemap_sem: Arc<Semaphore>,
+    osmf_sem: Arc<Semaphore>,
+    tilejson_url: String,
+    osm_tile_template: String,
+    font_url: String,
+    font_sha256: String,
+    retry_base_delay_ms: u64,
+}
+
+impl Fetcher {
+    pub fn new() -> Result<Self, RenderError> {
+        Self::with_endpoints(
+            OPENFREEMAP_TILEJSON_URL.to_string(),
+            DEFAULT_OSM_TILE_TEMPLATE.to_string(),
+            FONT_URL.to_string(),
+            FONT_SHA256.to_string(),
+            500,
+        )
+    }
+
+    /// Constructor allowing custom endpoints and retry backoff (used by offline HTTP mock tests).
+    pub fn with_endpoints(
+        tilejson_url: String,
+        osm_tile_template: String,
+        font_url: String,
+        font_sha256: String,
+        retry_base_delay_ms: u64,
+    ) -> Result<Self, RenderError> {
+        let user_agent = format!(
+            "render-maps/{} (+https://github.com/bitternbites/render-maps)",
+            env!("CARGO_PKG_VERSION")
+        );
+        let client = reqwest::Client::builder()
+            .user_agent(user_agent)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .timeout(TOTAL_TIMEOUT)
+            .build()
+            .map_err(|e| RenderError::Network {
+                target: "reqwest::Client".to_string(),
+                message: format!("failed to build HTTP client: {e}"),
+            })?;
+
+        Ok(Self {
+            client,
+            openfreemap_sem: Arc::new(Semaphore::new(OPENFREEMAP_CONCURRENCY)),
+            osmf_sem: Arc::new(Semaphore::new(OSMF_CONCURRENCY)),
+            tilejson_url,
+            osm_tile_template,
+            font_url,
+            font_sha256,
+            retry_base_delay_ms,
+        })
+    }
+
+    async fn fetch_with_retry(
+        &self,
+        url: &str,
+        sem: &Arc<Semaphore>,
+    ) -> Result<HttpOutcome, RenderError> {
+        let mut last_err = String::new();
+
+        for attempt in 0..=MAX_RETRIES {
+            let resp_res: Result<(), (String, Option<Duration>, bool)> = {
+                let _permit = sem.acquire().await.map_err(|e| RenderError::Network {
+                    target: url.to_string(),
+                    message: format!("semaphore closed: {e}"),
+                })?;
+
+                match self.client.get(url).send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status.is_success() {
+                            match resp.bytes().await {
+                                Ok(b) => return Ok(HttpOutcome::Ok(b.to_vec())),
+                                Err(e) => Err((format!("body read failed: {e}"), None, true)),
+                            }
+                        } else if status.as_u16() == 404 || status.as_u16() == 410 {
+                            return Ok(HttpOutcome::NotFound(status.as_u16()));
+                        } else if status.as_u16() == 429 || status.is_server_error() {
+                            let retry_after = resp
+                                .headers()
+                                .get(reqwest::header::RETRY_AFTER)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                                .map(|secs| Duration::from_secs(secs.min(30)));
+                            Err((format!("HTTP {status}"), retry_after, true))
+                        } else {
+                            Err((format!("HTTP {status}"), None, false))
+                        }
+                    }
+                    Err(e) => Err((format!("request error: {e}"), None, true)),
+                }
+            };
+
+            match resp_res {
+                Ok(_) => unreachable!(),
+                Err((msg, retry_after, retryable)) => {
+                    last_err = msg;
+                    if !retryable || attempt == MAX_RETRIES {
+                        break;
+                    }
+                    let delay = retry_after.unwrap_or_else(|| {
+                        let mult = 1u64 << attempt.min(6);
+                        Duration::from_millis(self.retry_base_delay_ms.saturating_mul(mult))
+                    });
+                    tracing::warn!(
+                        url = url,
+                        attempt = attempt + 1,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %last_err,
+                        "retrying transient HTTP error"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+
+        Err(RenderError::Network {
+            target: url.to_string(),
+            message: format!("exhausted retries ({MAX_RETRIES}): {last_err}"),
+        })
+    }
+
+    /// Ensure the locked Traditional Chinese font exists in XDG cache and matches `FONT_SHA256`.
+    /// Never falls back to system fonts; corrupt cache is deleted and re-fetched once.
+    pub async fn ensure_font(&self, cache: &CacheStore) -> Result<Arc<Vec<u8>>, RenderError> {
+        let font_path = cache.font_path();
+        let expected_sha = self.font_sha256.clone();
+
+        if font_path.exists() {
+            let p_clone = font_path.clone();
+            let exp_clone = expected_sha.clone();
+            let check =
+                tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, RenderError> {
+                    let bytes = fs::read(&p_clone).map_err(|e| RenderError::CacheIo {
+                        target: p_clone.display().to_string(),
+                        message: format!("failed to read cached font: {e}"),
+                    })?;
+                    let actual = sha256_hex(&bytes);
+                    if actual == exp_clone {
+                        Ok(Some(bytes))
+                    } else {
+                        tracing::warn!(
+                            path = %p_clone.display(),
+                            expected = %exp_clone,
+                            actual = %actual,
+                            "cached font SHA-256 mismatch; deleting and re-downloading once"
+                        );
+                        Ok(None)
+                    }
+                })
+                .await
+                .map_err(|e| RenderError::FontIntegrity {
+                    target: font_path.display().to_string(),
+                    message: format!("font verification task panicked: {e}"),
+                })??;
+
+            if let Some(valid_bytes) = check {
+                tracing::debug!(path = %font_path.display(), bytes = valid_bytes.len(), "font cache hit");
+                return Ok(Arc::new(valid_bytes));
+            }
+            cache.remove_corrupt(&font_path);
+        }
+
+        tracing::info!(url = %self.font_url, "downloading locked CJK font asset");
+        let bytes = match self
+            .fetch_with_retry(&self.font_url, &self.openfreemap_sem)
+            .await?
+        {
+            HttpOutcome::Ok(b) => b,
+            HttpOutcome::NotFound(code) => {
+                return Err(RenderError::FontIntegrity {
+                    target: self.font_url.clone(),
+                    message: format!("font download returned HTTP {code}"),
+                });
+            }
+        };
+
+        let p_clone = font_path.clone();
+        let url_clone = self.font_url.clone();
+        let verified = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, RenderError> {
+            let actual = sha256_hex(&bytes);
+            if actual != expected_sha {
+                return Err(RenderError::FontIntegrity {
+                    target: url_clone,
+                    message: format!(
+                        "downloaded font SHA-256 mismatch (expected {expected_sha}, got {actual}); refusing to cache at {}",
+                        p_clone.display()
+                    ),
+                });
+            }
+            StagedTempFile::write(&p_clone, &bytes)?.commit_replace(true)?;
+            Ok(bytes)
+        })
+        .await
+        .map_err(|e| RenderError::FontIntegrity {
+            target: self.font_url.clone(),
+            message: format!("font hashing/commit task panicked: {e}"),
+        })??;
+
+        tracing::info!(path = %font_path.display(), bytes = verified.len(), "font verified and cached");
+        Ok(Arc::new(verified))
+    }
+
+    async fn load_or_fetch_tilejson(
+        &self,
+        cache: &CacheStore,
+        force_fetch: bool,
+    ) -> Result<(String, String), RenderError> {
+        let tj_path = cache.tilejson_path();
+        if !force_fetch && tj_path.exists() {
+            match fs::read(&tj_path)
+                .ok()
+                .and_then(|b| parse_tilejson_bytes(&b).ok())
+            {
+                Some(parsed) => {
+                    tracing::debug!(version = %parsed.0, "TileJSON cache hit");
+                    return Ok(parsed);
+                }
+                None => {
+                    tracing::warn!(
+                        path = %tj_path.display(),
+                        "cached tilejson.json is corrupt; deleting and re-fetching"
+                    );
+                    cache.remove_corrupt(&tj_path);
+                }
+            }
+        }
+
+        let bytes = match self
+            .fetch_with_retry(&self.tilejson_url, &self.openfreemap_sem)
+            .await?
+        {
+            HttpOutcome::Ok(b) => b,
+            HttpOutcome::NotFound(code) => {
+                return Err(RenderError::Network {
+                    target: self.tilejson_url.clone(),
+                    message: format!("TileJSON endpoint returned HTTP {code}"),
+                });
+            }
+        };
+        let parsed = parse_tilejson_bytes(&bytes).map_err(|msg| RenderError::Network {
+            target: self.tilejson_url.clone(),
+            message: msg,
+        })?;
+        StagedTempFile::write(&tj_path, &bytes)?.commit_replace(false)?;
+        tracing::debug!(version = %parsed.0, template = %parsed.1, "fetched fresh TileJSON");
+        Ok(parsed)
+    }
+
+    /// Fetch or load from cache all MVT `.pbf` tiles for `tiles` under a single consistent
+    /// OpenFreeMap snapshot `<version>`. Automatically self-heals once on HTTP 404/410.
+    pub async fn fetch_mvt_tiles(
+        &self,
+        cache: &CacheStore,
+        tiles: &[TileCoord],
+        refresh: bool,
+    ) -> Result<(BTreeMap<TileCoord, Vec<u8>>, CacheStats), RenderError> {
+        let unique_tiles: Vec<TileCoord> = tiles
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let (mut version, mut template) = self.load_or_fetch_tilejson(cache, refresh).await?;
+
+        match self
+            .fetch_mvt_batch(cache, &unique_tiles, &version, &template, refresh)
+            .await?
+        {
+            BatchResult::Complete(map, stats) => {
+                if refresh {
+                    cache.prune_stale_mvt_versions(&version)?;
+                }
+                Ok((map, stats))
+            }
+            BatchResult::StaleSnapshot(status, tile) => {
+                tracing::warn!(
+                    old_version = %version,
+                    tile = %format!("{}/{}/{}", tile.z, tile.x, tile.y),
+                    status = status,
+                    "OpenFreeMap snapshot rotated (404/410); refreshing TileJSON and re-fetching full render batch"
+                );
+                let (new_ver, new_tpl) = self.load_or_fetch_tilejson(cache, true).await?;
+                version = new_ver;
+                template = new_tpl;
+
+                // Force re-fetch of the entire batch under the new version so no cross-version mixing occurs.
+                match self
+                    .fetch_mvt_batch(cache, &unique_tiles, &version, &template, true)
+                    .await?
+                {
+                    BatchResult::Complete(map, stats) => {
+                        if refresh {
+                            cache.prune_stale_mvt_versions(&version)?;
+                        }
+                        Ok((map, stats))
+                    }
+                    BatchResult::StaleSnapshot(code2, tile2) => Err(RenderError::Network {
+                        target: format_tile_url(&template, tile2),
+                        message: format!(
+                            "MVT tile still returned HTTP {code2} after TileJSON refresh (version {version})"
+                        ),
+                    }),
+                }
+            }
+        }
+    }
+
+    async fn fetch_mvt_batch(
+        &self,
+        cache: &CacheStore,
+        tiles: &[TileCoord],
+        version: &str,
+        template: &str,
+        bypass_cache: bool,
+    ) -> Result<BatchResult, RenderError> {
+        let mut results: BTreeMap<TileCoord, Vec<u8>> = BTreeMap::new();
+        let mut stats = CacheStats::default();
+        let mut to_fetch: Vec<TileCoord> = Vec::new();
+
+        for &tile in tiles {
+            let path = cache.mvt_tile_path(version, tile);
+            if !bypass_cache && path.exists() {
+                match fs::read(&path) {
+                    Ok(bytes) if is_valid_pbf_blob(&bytes) => {
+                        stats.hits += 1;
+                        results.insert(tile, bytes);
+                        continue;
+                    }
+                    Ok(_) | Err(_) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            "corrupt cached MVT tile; removing and re-fetching"
+                        );
+                        cache.remove_corrupt(&path);
+                    }
+                }
+            }
+            stats.misses += 1;
+            to_fetch.push(tile);
+        }
+
+        if to_fetch.is_empty() {
+            return Ok(BatchResult::Complete(results, stats));
+        }
+
+        let mut set = JoinSet::new();
+        for tile in to_fetch {
+            let fetcher = self.clone();
+            let cache_clone = cache.clone();
+            let ver = version.to_string();
+            let url = format_tile_url(template, tile);
+            set.spawn(async move {
+                let outcome = fetcher
+                    .fetch_with_retry(&url, &fetcher.openfreemap_sem)
+                    .await?;
+                match outcome {
+                    HttpOutcome::NotFound(code) => Ok((tile, None, Some(code))),
+                    HttpOutcome::Ok(bytes) => {
+                        if !is_valid_pbf_blob(&bytes) {
+                            return Err(RenderError::MvtDecode {
+                                target: url,
+                                message: "downloaded MVT payload is empty or invalid protobuf"
+                                    .to_string(),
+                            });
+                        }
+                        let path = cache_clone.mvt_tile_path(&ver, tile);
+                        StagedTempFile::write(&path, &bytes)?.commit_replace(false)?;
+                        Ok((tile, Some(bytes), None))
+                    }
+                }
+            });
+        }
+
+        while let Some(joined) = set.join_next().await {
+            let item = joined.map_err(|e| RenderError::Network {
+                target: "mvt_fetch_task".to_string(),
+                message: format!("MVT fetch task panicked: {e}"),
+            })??;
+            match item {
+                (tile, Some(bytes), None) => {
+                    results.insert(tile, bytes);
+                }
+                (tile, None, Some(code)) => {
+                    set.abort_all();
+                    return Ok(BatchResult::StaleSnapshot(code, tile));
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        Ok(BatchResult::Complete(results, stats))
+    }
+
+    /// Fetch or load from cache all 256x256 OSM raster PNG tiles for verification overlay,
+    /// strictly bounded by OSMF `Semaphore(2)`.
+    pub async fn fetch_osm_tiles(
+        &self,
+        cache: &CacheStore,
+        tiles: &[TileCoord],
+        refresh: bool,
+    ) -> Result<(BTreeMap<TileCoord, Vec<u8>>, CacheStats), RenderError> {
+        let unique_tiles: Vec<TileCoord> = tiles
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let mut results: BTreeMap<TileCoord, Vec<u8>> = BTreeMap::new();
+        let mut stats = CacheStats::default();
+        let mut to_fetch: Vec<TileCoord> = Vec::new();
+
+        for &tile in &unique_tiles {
+            let path = cache.osm_tile_path(tile);
+            if !refresh && path.exists() {
+                match fs::read(&path) {
+                    Ok(bytes) if is_valid_osm_png(&bytes) => {
+                        stats.hits += 1;
+                        results.insert(tile, bytes);
+                        continue;
+                    }
+                    Ok(_) | Err(_) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            "corrupt cached OSM PNG tile; removing and re-fetching"
+                        );
+                        cache.remove_corrupt(&path);
+                    }
+                }
+            }
+            stats.misses += 1;
+            to_fetch.push(tile);
+        }
+
+        if to_fetch.is_empty() {
+            return Ok((results, stats));
+        }
+
+        let mut set = JoinSet::new();
+        for tile in to_fetch {
+            let fetcher = self.clone();
+            let cache_clone = cache.clone();
+            let url = format_tile_url(&self.osm_tile_template, tile);
+            set.spawn(async move {
+                let outcome = fetcher.fetch_with_retry(&url, &fetcher.osmf_sem).await?;
+                match outcome {
+                    HttpOutcome::NotFound(code) => Err(RenderError::Network {
+                        target: url,
+                        message: format!("OSM raster tile returned HTTP {code}"),
+                    }),
+                    HttpOutcome::Ok(bytes) => {
+                        if !is_valid_osm_png(&bytes) {
+                            return Err(RenderError::Network {
+                                target: url,
+                                message: "downloaded OSM tile is not a valid 256x256 PNG"
+                                    .to_string(),
+                            });
+                        }
+                        let path = cache_clone.osm_tile_path(tile);
+                        StagedTempFile::write(&path, &bytes)?.commit_replace(false)?;
+                        Ok((tile, bytes))
+                    }
+                }
+            });
+        }
+
+        while let Some(joined) = set.join_next().await {
+            let (tile, bytes) = joined.map_err(|e| RenderError::Network {
+                target: "osm_fetch_task".to_string(),
+                message: format!("OSM fetch task panicked: {e}"),
+            })??;
+            results.insert(tile, bytes);
+        }
+
+        Ok((results, stats))
+    }
+}
+
+enum BatchResult {
+    Complete(BTreeMap<TileCoord, Vec<u8>>, CacheStats),
+    StaleSnapshot(u16, TileCoord),
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn format_tile_url(template: &str, tile: TileCoord) -> String {
+    template
+        .replace("{z}", &tile.z.to_string())
+        .replace("{x}", &tile.x.to_string())
+        .replace("{y}", &tile.y.to_string())
+}
+
+/// Extract `(version, tiles[0])` from OpenFreeMap TileJSON bytes.
+pub fn parse_tilejson_bytes(bytes: &[u8]) -> Result<(String, String), String> {
+    let doc: TileJsonDoc =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid TileJSON: {e}"))?;
+    let template = doc
+        .tiles
+        .into_iter()
+        .next()
+        .ok_or_else(|| "TileJSON contains empty tiles array".to_string())?;
+    let version = extract_version_from_template(&template);
+    Ok((version, template))
+}
+
+pub fn extract_version_from_template(template: &str) -> String {
+    // Look for segment right before `/{z}/`, e.g. `.../planet/20261122_124456_pt/{z}/{x}/{y}.pbf`
+    if let Some(prefix) = template.split("/{z}/").next() {
+        if let Some(seg) = prefix.rsplit('/').next() {
+            let valid = !seg.is_empty()
+                && seg != "planet"
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.');
+            if valid {
+                return seg.to_string();
+            }
+        }
+    }
+    sha256_hex(template.as_bytes())[..12].to_string()
+}
+
+fn is_valid_pbf_blob(raw: &[u8]) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let uncompressed = if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        let mut dec = GzDecoder::new(raw);
+        let mut buf = Vec::new();
+        if dec.read_to_end(&mut buf).is_err() {
+            return false;
+        }
+        buf
+    } else {
+        raw.to_vec()
+    };
+    mvt_reader::Reader::new(uncompressed).is_ok()
+}
+
+fn is_valid_osm_png(raw: &[u8]) -> bool {
+    matches!(decode_png_to_rgb(raw, "<osm-tile>"), Ok((256, 256, _)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_openfreemap_version_or_hashes_fallback() {
+        assert_eq!(
+            extract_version_from_template(
+                "https://tiles.openfreemap.org/planet/20261122_124456_pt/{z}/{x}/{y}.pbf"
+            ),
+            "20261122_124456_pt"
+        );
+        let fallback =
+            extract_version_from_template("https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf");
+        assert_eq!(fallback.len(), 12);
+        assert!(fallback.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+}

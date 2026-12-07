@@ -1,0 +1,30 @@
+[package]
+name = "render-maps"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Deterministic pure-Rust muted-color ecology map generator for 7cm x 7cm journal prints"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+flate2 = "1.0"
+geo = "0.28"
+geo-types = "0.7"
+hex = "0.4"
+i_overlay = "1.9"
+mvt-reader = "=2.1.0"
+png = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"] }
+resvg = "0.44"
+rustybuzz = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+
+[dev-dependencies]
+tempfile = "3.13"

@@ -1,15 +1,15 @@
 pub mod cache;
-pub mod classify;
+pub(crate) mod classify;
 pub mod error;
 pub mod fetch;
 pub mod geometry;
 pub mod input;
 pub mod layout;
-pub mod mvt;
+pub(crate) mod mvt;
 pub mod projection;
 pub mod rasterize;
 pub mod style;
-pub mod svg_emit;
+pub(crate) mod svg_emit;
 pub mod verify;
 
 use std::collections::BTreeMap;
@@ -21,14 +21,14 @@ use std::time::Instant;
 use crate::cache::{CacheStore, StagedTempFile};
 use crate::classify::{classify_features, ClassifiedFeatures};
 use crate::error::RenderError;
-use crate::fetch::{CacheStats, Fetcher};
+use crate::fetch::{load_cached_font, CacheStats, Fetcher};
 use crate::geometry::{build_geometry, DriftMetrics, ProcessedGeometry};
 use crate::input::{default_stem, parse_google_maps_url, validate_stem, Coord};
 use crate::layout::{CollisionPlacer, LayoutResult, TextMeasurer};
 use crate::mvt::decode_mvt_grid;
 use crate::projection::{TileCoord, Viewport};
 use crate::rasterize::{encode_png_with_phys, rasterize_svg_to_rgb, read_svg_bounded};
-use crate::style::{CANVAS_PX, MAX_ZOOM, MIN_ZOOM, MVT_MARGIN_PX, PNG_PHYS_PPM};
+use crate::style::{CANVAS_PX, FONT_SHA256, MAX_ZOOM, MIN_ZOOM, MVT_MARGIN_PX, PNG_PHYS_PPM};
 use crate::svg_emit::emit_svg;
 use crate::verify::{blend_overlay_50_50, build_osm_basemap_rgb, decode_png_to_rgb};
 
@@ -72,6 +72,58 @@ pub struct OfflineRenderOutput {
     pub raw_feature_count: usize,
 }
 
+struct FinalizedRender {
+    svg: String,
+    png: Vec<u8>,
+    osm_png: Option<Vec<u8>>,
+    overlay_png: Option<Vec<u8>>,
+    layout: LayoutResult,
+}
+
+/// Shared deterministic Phase 2 pipeline: label placement -> SVG -> PNG (+ optional 50/50 overlay).
+fn finalize_render(
+    vp: &Viewport,
+    classified: &ClassifiedFeatures,
+    geom: &ProcessedGeometry,
+    font_bytes: &[u8],
+    osm_rgb_opt: Option<&[u8]>,
+) -> Result<FinalizedRender, RenderError> {
+    let measurer = TextMeasurer::new(font_bytes)?;
+    let layout =
+        CollisionPlacer::new().place_all(&classified.labels, &classified.landmarks, &measurer);
+    let svg = emit_svg(vp, geom, &layout);
+    let rendered_rgb = rasterize_svg_to_rgb(&svg, font_bytes)?;
+    let png = encode_png_with_phys(&rendered_rgb, CANVAS_PX, CANVAS_PX, PNG_PHYS_PPM)?;
+
+    let (osm_png, overlay_png) = if let Some(osm_rgb) = osm_rgb_opt {
+        let overlay_rgb = blend_overlay_50_50(&rendered_rgb, osm_rgb)?;
+        (
+            Some(encode_png_with_phys(
+                osm_rgb,
+                CANVAS_PX,
+                CANVAS_PX,
+                PNG_PHYS_PPM,
+            )?),
+            Some(encode_png_with_phys(
+                &overlay_rgb,
+                CANVAS_PX,
+                CANVAS_PX,
+                PNG_PHYS_PPM,
+            )?),
+        )
+    } else {
+        (None, None)
+    };
+
+    Ok(FinalizedRender {
+        svg,
+        png,
+        osm_png,
+        overlay_png,
+        layout,
+    })
+}
+
 /// Pure offline rendering entrypoint for deterministic tests and library callers.
 pub fn render_from_tiles(
     coord: Coord,
@@ -93,43 +145,22 @@ pub fn render_from_tiles(
     let classified = classify_features(&decoded, &vp, &mvt_grid);
     let geom = build_geometry(&classified, &vp, &mvt_grid);
 
-    let measurer = TextMeasurer::new(font_bytes)?;
-    let layout =
-        CollisionPlacer::new().place_all(&classified.labels, &classified.landmarks, &measurer);
-
-    let svg = emit_svg(&vp, &geom, &layout);
-    let rendered_rgb = rasterize_svg_to_rgb(&svg, font_bytes)?;
-    let png = encode_png_with_phys(&rendered_rgb, CANVAS_PX, CANVAS_PX, PNG_PHYS_PPM)?;
-
-    let (osm_png, overlay_png) = if let Some(osm_tiles) = raw_osm_tiles {
+    let osm_rgb = if let Some(osm_tiles) = raw_osm_tiles {
         let (osm_grid, dx, dy) = vp.osm_grid();
-        let osm_rgb = build_osm_basemap_rgb(osm_tiles, &osm_grid, dx, dy)?;
-        let overlay_rgb = blend_overlay_50_50(&rendered_rgb, &osm_rgb)?;
-        (
-            Some(encode_png_with_phys(
-                &osm_rgb,
-                CANVAS_PX,
-                CANVAS_PX,
-                PNG_PHYS_PPM,
-            )?),
-            Some(encode_png_with_phys(
-                &overlay_rgb,
-                CANVAS_PX,
-                CANVAS_PX,
-                PNG_PHYS_PPM,
-            )?),
-        )
+        Some(build_osm_basemap_rgb(osm_tiles, &osm_grid, dx, dy)?)
     } else {
-        (None, None)
+        None
     };
 
+    let finalized = finalize_render(&vp, &classified, &geom, font_bytes, osm_rgb.as_deref())?;
+
     Ok(OfflineRenderOutput {
-        svg,
-        png,
-        osm_png,
-        overlay_png,
+        svg: finalized.svg,
+        png: finalized.png,
+        osm_png: finalized.osm_png,
+        overlay_png: finalized.overlay_png,
         drift: geom.drift,
-        layout,
+        layout: finalized.layout,
         raw_feature_count: classified.raw_feature_count,
     })
 }
@@ -353,56 +384,16 @@ pub async fn run_render_with(
     // Phase 2: Single-threaded deterministic layout -> SVG -> resvg -> PNG (+ optional 50/50 overlay)
     let p2_start = Instant::now();
     let osm_rgb_opt = osm_opt.map(|(rgb, _)| rgb);
-    struct Phase2Output {
-        svg: String,
-        png: Vec<u8>,
-        osm_png: Option<Vec<u8>>,
-        overlay_png: Option<Vec<u8>>,
-        layout: LayoutResult,
-    }
 
-    let p2 = tokio::task::spawn_blocking(move || -> Result<Phase2Output, RenderError> {
-        let measurer = TextMeasurer::new(&font_bytes)?;
-        let layout =
-            CollisionPlacer::new().place_all(&classified.labels, &classified.landmarks, &measurer);
-        let svg = emit_svg(&vp, &geom, &layout);
-        let rendered_rgb = rasterize_svg_to_rgb(&svg, &font_bytes)?;
-        let png = encode_png_with_phys(&rendered_rgb, CANVAS_PX, CANVAS_PX, PNG_PHYS_PPM)?;
-
-        let (osm_png, overlay_png) = if let Some(osm_rgb) = osm_rgb_opt {
-            let overlay_rgb = blend_overlay_50_50(&rendered_rgb, &osm_rgb)?;
-            (
-                Some(encode_png_with_phys(
-                    &osm_rgb,
-                    CANVAS_PX,
-                    CANVAS_PX,
-                    PNG_PHYS_PPM,
-                )?),
-                Some(encode_png_with_phys(
-                    &overlay_rgb,
-                    CANVAS_PX,
-                    CANVAS_PX,
-                    PNG_PHYS_PPM,
-                )?),
-            )
-        } else {
-            (None, None)
-        };
-
-        Ok(Phase2Output {
-            svg,
-            png,
-            osm_png,
-            overlay_png,
-            layout,
-        })
+    let p2 = tokio::task::spawn_blocking(move || {
+        finalize_render(&vp, &classified, &geom, &font_bytes, osm_rgb_opt.as_deref())
     })
     .await
     .map_err(|e| RenderError::SvgRasterize {
         target: "phase2".to_string(),
         message: format!("Phase 2 render task panicked: {e}"),
     })??;
-    let Phase2Output {
+    let FinalizedRender {
         svg: svg_str,
         png: png_bytes,
         osm_png: osm_png_opt,
@@ -446,20 +437,16 @@ fn default_rasterize_out_path(svg_path: &Path) -> PathBuf {
     svg_path.with_extension("png")
 }
 
-/// Top-level CLI `rasterize` entrypoint using XDG cache and default locked font.
-pub async fn run_rasterize(args: RasterizeArgs) -> Result<Vec<PathBuf>, RenderError> {
-    let cache = CacheStore::from_env()?;
-    let fetcher = Fetcher::new()?;
-    run_rasterize_with(args, cache, fetcher, FontSource::CachedLocked).await
+struct PreparedRasterize {
+    svg_path: PathBuf,
+    svg_str: String,
+    out_png: PathBuf,
+    overlay_png: Option<PathBuf>,
+    osm_bytes: Option<Vec<u8>>,
+    force: bool,
 }
 
-/// Parameterized `rasterize` orchestrator supporting offline font injection in tests.
-pub async fn run_rasterize_with(
-    args: RasterizeArgs,
-    cache: CacheStore,
-    fetcher: Fetcher,
-    font_source: FontSource<'_>,
-) -> Result<Vec<PathBuf>, RenderError> {
+fn prepare_rasterize(args: RasterizeArgs) -> Result<PreparedRasterize, RenderError> {
     if args.osm_png.is_some() != args.overlay_png.is_some() {
         return Err(RenderError::InvalidInput {
             target: "--osm / --overlay".to_string(),
@@ -483,36 +470,74 @@ pub async fn run_rasterize_with(
     }
 
     let svg_str = read_svg_bounded(&args.svg_path)?;
-    let osm_bytes_opt = if let Some(ref osm_path) = args.osm_png {
-        let bytes = fs::read(osm_path).map_err(|e| RenderError::CacheIo {
+    let osm_bytes = if let Some(ref osm_path) = args.osm_png {
+        Some(fs::read(osm_path).map_err(|e| RenderError::CacheIo {
             target: osm_path.display().to_string(),
             message: format!("failed to read OSM verification PNG: {e}"),
-        })?;
-        Some(bytes)
+        })?)
     } else {
         None
     };
 
+    Ok(PreparedRasterize {
+        svg_path: args.svg_path,
+        svg_str,
+        out_png,
+        overlay_png: args.overlay_png,
+        osm_bytes,
+        force: args.force,
+    })
+}
+
+/// Top-level CLI `rasterize` entrypoint using XDG cache and default locked font.
+/// Validates inputs first and avoids constructing an HTTP client when the locked font is cached.
+pub async fn run_rasterize(args: RasterizeArgs) -> Result<Vec<PathBuf>, RenderError> {
+    let prep = prepare_rasterize(args)?;
+    let cache = CacheStore::from_env()?;
+    let font_bytes = match load_cached_font(&cache, FONT_SHA256).await? {
+        Some(cached) => cached,
+        None => Fetcher::new()?.ensure_font(&cache).await?,
+    };
+    finish_rasterize(prep, font_bytes).await
+}
+
+/// Parameterized `rasterize` orchestrator supporting offline font injection in tests.
+pub async fn run_rasterize_with(
+    args: RasterizeArgs,
+    cache: CacheStore,
+    fetcher: Fetcher,
+    font_source: FontSource<'_>,
+) -> Result<Vec<PathBuf>, RenderError> {
+    let prep = prepare_rasterize(args)?;
     let font_bytes: Arc<Vec<u8>> = match font_source {
         FontSource::CachedLocked => fetcher.ensure_font(&cache).await?,
         FontSource::InMemory(b) => Arc::new(b.to_vec()),
     };
+    finish_rasterize(prep, font_bytes).await
+}
 
+async fn finish_rasterize(
+    prep: PreparedRasterize,
+    font_bytes: Arc<Vec<u8>>,
+) -> Result<Vec<PathBuf>, RenderError> {
+    let svg_path = prep.svg_path;
+    let svg_str = prep.svg_str;
+    let osm_bytes = prep.osm_bytes;
     let (png_bytes, overlay_bytes_opt) = tokio::task::spawn_blocking(move || {
-        rasterize_with_font(&svg_str, &font_bytes, osm_bytes_opt.as_deref())
+        rasterize_with_font(&svg_str, &font_bytes, osm_bytes.as_deref())
     })
     .await
     .map_err(|e| RenderError::SvgRasterize {
-        target: args.svg_path.display().to_string(),
+        target: svg_path.display().to_string(),
         message: format!("rasterize task panicked: {e}"),
     })??;
 
-    let mut outputs = vec![(out_png, png_bytes)];
-    if let (Some(ov_path), Some(ov_bytes)) = (args.overlay_png, overlay_bytes_opt) {
+    let mut outputs = vec![(prep.out_png, png_bytes)];
+    if let (Some(ov_path), Some(ov_bytes)) = (prep.overlay_png, overlay_bytes_opt) {
         outputs.push((ov_path, ov_bytes));
     }
 
-    let committed = commit_staged_files(outputs, args.force)?;
+    let committed = commit_staged_files(outputs, prep.force)?;
     for p in &committed {
         tracing::info!(path = %p.display(), "wrote output file");
     }

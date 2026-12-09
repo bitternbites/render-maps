@@ -2,9 +2,9 @@
 
 A pure-Rust CLI that turns a Google Maps link into square muted-color SVG and print-ready PNG maps for 7 cm × 7 cm journal prints, with optional OpenStreetMap overlay verification.
 
-<p align="center">
-  <img src="docs/assets/bali-example.png" width="420" alt="Rendered map for 25.1676167, 121.4200611">
-</p>
+| Coastal (`25.1676167, 121.4200611`, z15) | Mountain (`24.9441083, 121.6224184`, z14) | Urban (`25.0317958, 121.5347839`, z16) |
+| :---: | :---: | :---: |
+| <img src="docs/assets/coastal-example.png" width="260" alt="Coastal map for 25.1676167, 121.4200611"> | <img src="docs/assets/mountain-example.png" width="260" alt="Mountain map for 24.9441083, 121.6224184"> | <img src="docs/assets/urban-example.png" width="260" alt="Urban map for 25.0317958, 121.5347839"> |
 
 ## Install
 

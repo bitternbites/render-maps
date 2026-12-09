@@ -237,6 +237,70 @@ fn group3_4_5_bali_coastal_offline_e2e_and_determinism() {
     );
 }
 
+#[test]
+fn group3_4_5_mountain_offline_e2e_and_determinism() {
+    let font = subset_font();
+    let coord = Coord {
+        lat: 24.9441083,
+        lon: 121.6224184,
+    };
+    let mvt = load_fixture_mvt("tests/fixtures/mountain/mvt/openfreemap/fixture", coord, 14);
+    let out1 = render_from_tiles(coord, 14, &mvt, None, &font).unwrap();
+    let out2 = render_from_tiles(coord, 14, &mvt, None, &font).unwrap();
+
+    assert_eq!(out1.svg, out2.svg, "Mountain SVG must be byte-identical");
+    assert_eq!(out1.png, out2.png, "Mountain PNG must be byte-identical");
+    assert!(
+        out1.drift.max_px <= MAX_SMOOTH_DRIFT_PX,
+        "Mountain max drift {:.3}px exceeded {MAX_SMOOTH_DRIFT_PX}px",
+        out1.drift.max_px
+    );
+    assert_all_svg_path_coords_in_clip_box(&out1.svg);
+
+    let (w, h, ct, dims) = inspect_png_header(&out1.png);
+    assert_eq!((w, h), (CANVAS_PX, CANVAS_PX));
+    assert_eq!(ct, png::ColorType::Rgb);
+    let dims = dims.expect("pHYs chunk must be present");
+    assert_eq!(dims.xppu, PNG_PHYS_PPM);
+    assert_eq!(dims.yppu, PNG_PHYS_PPM);
+    assert!(
+        out1.svg.contains("url(#pat-forest)"),
+        "Mountain map must include forest natural-zone fills"
+    );
+}
+
+#[test]
+fn group3_4_5_urban_offline_e2e_and_determinism() {
+    let font = subset_font();
+    let coord = Coord {
+        lat: 25.0317958,
+        lon: 121.5347839,
+    };
+    let mvt = load_fixture_mvt("tests/fixtures/urban/mvt/openfreemap/fixture", coord, 16);
+    let out1 = render_from_tiles(coord, 16, &mvt, None, &font).unwrap();
+    let out2 = render_from_tiles(coord, 16, &mvt, None, &font).unwrap();
+
+    assert_eq!(out1.svg, out2.svg, "Urban SVG must be byte-identical");
+    assert_eq!(out1.png, out2.png, "Urban PNG must be byte-identical");
+    assert!(
+        out1.drift.max_px <= MAX_SMOOTH_DRIFT_PX,
+        "Urban max drift {:.3}px exceeded {MAX_SMOOTH_DRIFT_PX}px",
+        out1.drift.max_px
+    );
+    assert_all_svg_path_coords_in_clip_box(&out1.svg);
+
+    let (w, h, ct, dims) = inspect_png_header(&out1.png);
+    assert_eq!((w, h), (CANVAS_PX, CANVAS_PX));
+    assert_eq!(ct, png::ColorType::Rgb);
+    let dims = dims.expect("pHYs chunk must be present");
+    assert_eq!(dims.xppu, PNG_PHYS_PPM);
+    assert_eq!(dims.yppu, PNG_PHYS_PPM);
+    assert!(
+        out1.svg.contains("<g id=\"transit\"") && out1.svg.contains("stroke=\"#C4C2BC\""),
+        "Urban map must emit transit centerlines"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Group 6: resvg paint-order="stroke" pixel verification + omitted font-family
 // ---------------------------------------------------------------------------

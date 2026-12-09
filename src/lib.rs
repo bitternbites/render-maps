@@ -33,14 +33,18 @@ use crate::io::cache::{CacheStore, StagedTempFile};
 use crate::io::fetch::{load_cached_font, CacheStats, Fetcher};
 use crate::io::input::{default_stem, parse_google_maps_url, validate_stem, Coord};
 use crate::map::classify::{classify_features, ClassifiedFeatures};
-use crate::map::geometry::{build_geometry, DriftMetrics, ProcessedGeometry};
+use crate::map::geometry::{
+    build_geometry, transit_path_midpoint, DriftMetrics, ProcessedGeometry,
+};
 use crate::map::layout::{CollisionPlacer, LayoutResult, TextMeasurer};
 use crate::map::mvt::decode_mvt_grid;
-use crate::map::projection::{TileCoord, Viewport};
+use crate::map::projection::{world_px_to_latlon, TileCoord, Viewport};
 use crate::render::rasterize::{encode_png_with_phys, rasterize_svg_to_rgb, read_svg_bounded};
 use crate::render::svg_emit::emit_svg;
 use crate::render::verify::{blend_overlay_50_50, build_osm_basemap_rgb, decode_png_to_rgb};
-use crate::style::{CANVAS_PX, FONT_SHA256, MAX_ZOOM, MIN_ZOOM, MVT_MARGIN_PX, PNG_PHYS_PPM};
+use crate::style::{
+    blend_transit_color, CANVAS_PX, FONT_SHA256, MAX_ZOOM, MIN_ZOOM, MVT_MARGIN_PX, PNG_PHYS_PPM,
+};
 
 /// Controls where `run_render_with` and `run_rasterize_with` obtain the locked CJK font bytes.
 #[derive(Debug, Clone, Copy)]
@@ -365,8 +369,21 @@ pub async fn run_render_with(
         }
     };
 
-    let (font_bytes, (classified, geom, mvt_stats), osm_opt) =
+    let (font_bytes, (classified, mut geom, mvt_stats), osm_opt) =
         tokio::try_join!(font_fut, mvt_fut, osm_fut)?;
+
+    for tp in &mut geom.transit {
+        let ((mx, my), dir_xy) = transit_path_midpoint(&tp.path);
+        let mid_coord = world_px_to_latlon(vp.origin_world_x + mx, vp.origin_world_y + my, vp.zoom);
+        if let Some(hex) = fetcher
+            .fetch_transit_color_at(&cache, mid_coord.lat, mid_coord.lon, dir_xy, args.refresh)
+            .await
+        {
+            if let Some(blended) = blend_transit_color(&hex) {
+                tp.color = blended;
+            }
+        }
+    }
 
     let p1_ms = p1_start.elapsed().as_millis() as u64;
     tracing::debug!(

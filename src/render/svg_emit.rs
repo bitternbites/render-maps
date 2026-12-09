@@ -17,7 +17,7 @@ use crate::style::{
     LANDMARK_FONT_PX, MARKER_DOT_R, MARKER_HALO_OPACITY, MARKER_HALO_R, MARKER_RING_R, PARK,
     PHYSICAL_MM, RESERVE, RESERVE_CANOPY, ROAD_MOTORWAY, ROAD_MOTORWAY_WIDTH, ROAD_PRIMARY,
     ROAD_PRIMARY_WIDTH, ROAD_SECONDARY, ROAD_SECONDARY_WIDTH, ROAD_TRUNK_WIDTH, TEXT, TEXT_HALO,
-    TEXT_HALO_WIDTH, TILE_SIZE, TRANSIT, TRANSIT_WIDTH, WATER, WATERWAY_CANAL_WIDTH,
+    TEXT_HALO_WIDTH, TILE_SIZE, TRANSIT_WIDTH, WATER, WATERWAY_CANAL_WIDTH,
     WATERWAY_RIVER_WIDTH, WATERWAY_STREAM_WIDTH, WETLAND, WETLAND_DASHES,
 };
 
@@ -319,15 +319,15 @@ pub fn emit_svg(vp: &Viewport, geom: &ProcessedGeometry, layout: &LayoutResult) 
     }
     let _ = writeln!(svg, "  </g>");
 
-    // Layer 5: transit (single fixed muted rail color, no station labels)
+    // Layer 5: transit (light gray subtly tinted per MRT line, no station labels)
     let _ = writeln!(
         svg,
-        "  <g id=\"transit\" fill=\"none\" stroke=\"{TRANSIT}\" stroke-width=\"{TRANSIT_WIDTH:.1}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
+        "  <g id=\"transit\" fill=\"none\" stroke-width=\"{TRANSIT_WIDTH:.1}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
     );
     for line in &geom.transit {
         let mut d = String::new();
-        format_path_into(&mut d, line);
-        let _ = writeln!(svg, "    <path d=\"{d}\"/>");
+        format_path_into(&mut d, &line.path);
+        let _ = writeln!(svg, "    <path d=\"{d}\" stroke=\"{}\"/>", line.color);
     }
     let _ = writeln!(svg, "  </g>");
 

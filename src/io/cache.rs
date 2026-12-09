@@ -75,6 +75,12 @@ impl CacheStore {
         self.root.join("fonts").join(FONT_FILENAME)
     }
 
+    pub fn overpass_transit_path(&self, bbox_key: &str) -> PathBuf {
+        self.root
+            .join("overpass")
+            .join(format!("transit-{bbox_key}.json"))
+    }
+
     pub fn remove_corrupt(&self, path: &Path) {
         if let Err(e) = fs::remove_file(path) {
             tracing::debug!(path = %path.display(), error = %e, "failed to remove corrupt cache entry");

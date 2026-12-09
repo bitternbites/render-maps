@@ -26,22 +26,24 @@ pub const MAX_SVG_BYTES: u64 = 10 * 1024 * 1024;
 pub const LAND: &str = "#E8E4DC";
 pub const LAND_RGB: [u8; 3] = [0xE8, 0xE4, 0xDC];
 pub const WATER: &str = "#B4C8D0";
-pub const FOREST: &str = "#B8C7B2";
-pub const FOREST_PATTERN: &str = "#7F947C";
+pub const FOREST: &str = "#A4B7A1";
+pub const FOREST_PATTERN: &str = "#6C836A";
 pub const GRASSLAND: &str = "#D7DEC7";
 pub const GRASSLAND_PATTERN: &str = "#99A889";
 pub const PARK: &str = "#C7D8C5";
 pub const WETLAND: &str = "#CFD5BD";
 pub const WETLAND_DASHES: &str = "#8B9678";
-pub const RESERVE: &str = "#A4B7A1";
-pub const RESERVE_CANOPY: &str = "#6C836A";
+pub const RESERVE: &str = "#B8C7B2";
+pub const RESERVE_CANOPY: &str = "#7F947C";
 pub const BEACH: &str = "#E0D5BC";
 pub const BEACH_DOTS: &str = "#B5A689";
 
 pub const ROAD_MOTORWAY: &str = "#F8F6F1";
 pub const ROAD_PRIMARY: &str = "#F5F3EE";
 pub const ROAD_SECONDARY: &str = "#EFECE5";
-pub const TRANSIT: &str = "#A6A49E";
+pub const TRANSIT: &str = "#C4C2BC";
+pub const TRANSIT_RGB: [u8; 3] = [0xC4, 0xC2, 0xBC];
+pub const TRANSIT_TINT_RATIO: f64 = 0.10;
 
 pub const TEXT: &str = "#666560";
 pub const TEXT_HALO: &str = "#F5F3EE";
@@ -88,6 +90,7 @@ pub const STITCH_MAX_ANGLE_DEG: f64 = 45.0;
 // Upstream endpoints & pinned font asset (verified in Phase 0)
 pub const OPENFREEMAP_TILEJSON_URL: &str = "https://tiles.openfreemap.org/planet";
 pub const OSM_TILE_URL_TEMPLATE: &str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+pub const OSM_MAP_API_URL: &str = "https://api.openstreetmap.org/api/0.6/map.json";
 pub const USER_AGENT: &str = concat!(
     "render-maps/",
     env!("CARGO_PKG_VERSION"),
@@ -101,3 +104,50 @@ pub const FONT_SHA256: &str = "dce08bd4fd91aa8aa76ed8fea4b694c2dfb8550f67871e326
 
 pub const RENDER_MAPS_XMLNS: &str = "https://bitternbites.dev/ns/render-maps/v1";
 pub const METADATA_SCHEMA_VERSION: u32 = 1;
+
+/// Blend a route's `#RRGGBB`, `#RGB`, or common CSS named color subtly into `TRANSIT_RGB`.
+pub fn blend_transit_color(color: &str) -> Option<String> {
+    let trimmed = color.trim();
+    let (r, g, b) = if let Some(raw) = trimmed.strip_prefix('#') {
+        match raw.len() {
+            6 => (
+                u8::from_str_radix(&raw[0..2], 16).ok()?,
+                u8::from_str_radix(&raw[2..4], 16).ok()?,
+                u8::from_str_radix(&raw[4..6], 16).ok()?,
+            ),
+            3 => {
+                let expand = |s: &str| u8::from_str_radix(s, 16).ok().map(|v| v * 17);
+                (expand(&raw[0..1])?, expand(&raw[1..2])?, expand(&raw[2..3])?)
+            }
+            _ => return None,
+        }
+    } else {
+        match trimmed.to_ascii_lowercase().as_str() {
+            "red" => (0xE3, 0x00, 0x2C),
+            "orange" => (0xF8, 0xB6, 0x1C),
+            "yellow" | "gold" => (0xFD, 0xDB, 0x00),
+            "green" => (0x00, 0x86, 0x59),
+            "blue" => (0x00, 0x70, 0xBD),
+            "brown" => (0xC4, 0x8C, 0x31),
+            "purple" | "violet" => (0x82, 0x46, 0xAF),
+            "pink" | "magenta" => (0xE8, 0x7A, 0x90),
+            "cyan" | "teal" => (0x00, 0x96, 0x88),
+            "lime" => (0x8B, 0xC3, 0x4A),
+            "navy" => (0x00, 0x3B, 0x73),
+            "maroon" => (0x80, 0x00, 0x00),
+            "olive" => (0x80, 0x80, 0x00),
+            _ => return None,
+        }
+    };
+    let mix = |base: u8, tint: u8| -> u8 {
+        ((base as f64) * (1.0 - TRANSIT_TINT_RATIO) + (tint as f64) * TRANSIT_TINT_RATIO)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Some(format!(
+        "#{:02X}{:02X}{:02X}",
+        mix(TRANSIT_RGB[0], r),
+        mix(TRANSIT_RGB[1], g),
+        mix(TRANSIT_RGB[2], b),
+    ))
+}

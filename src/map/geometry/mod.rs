@@ -27,6 +27,7 @@ use crate::style::{
 
 pub use polygon::union_tile_polygons;
 pub use stitch::stitch_tile_lines;
+pub use transit::transit_path_midpoint;
 
 use polygon::process_polygon_group;
 use smooth::smooth_open_polyline;
@@ -62,6 +63,13 @@ pub struct SmoothPolygon {
     pub rings: Vec<SmoothPath>,
 }
 
+/// A deduplicated transit centerline paired with its resolved muted stroke color.
+#[derive(Debug, Clone)]
+pub struct TransitPath {
+    pub path: SmoothPath,
+    pub color: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DriftMetrics {
     pub max_px: f64,
@@ -77,7 +85,7 @@ pub struct ProcessedGeometry {
     pub water_areas: Vec<SmoothPolygon>,
     pub waterways: BTreeMap<WaterwayKind, Vec<SmoothPath>>,
     pub roads: BTreeMap<RoadKind, Vec<SmoothPath>>,
-    pub transit: Vec<SmoothPath>,
+    pub transit: Vec<TransitPath>,
     pub drift: DriftMetrics,
 }
 

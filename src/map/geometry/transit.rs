@@ -6,10 +6,11 @@
 
 use crate::map::classify::TileLine;
 use crate::map::projection::{TileGridSpan, Viewport};
+use crate::style::TRANSIT;
 
 use super::smooth::rdp_straight_polyline;
 use super::stitch::{clip_polyline_to_box, stitch_tile_lines, unit_vec};
-use super::{SmoothPath, CLIP_MAX, CLIP_MIN, STITCH_COS_LIMIT};
+use super::{PathSegment, SmoothPath, TransitPath, CLIP_MAX, CLIP_MIN, STITCH_COS_LIMIT};
 
 fn project_point_to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> ((f64, f64), f64) {
     let dx = b.0 - a.0;
@@ -74,7 +75,7 @@ pub(super) fn process_transit_lines(
     grid: &TileGridSpan,
     rdp_eps: f64,
     drift_samples: &mut Vec<f64>,
-) -> Vec<SmoothPath> {
+) -> Vec<TransitPath> {
     const PARALLEL_DEDUP_PX: f64 = 14.0;
     const PARALLEL_COS_MIN: f64 = 0.85; // ~31.8 degrees
     const BRANCH_SNAP_PX: f64 = 18.0;
@@ -219,10 +220,45 @@ pub(super) fn process_transit_lines(
                 }
             }
             if let Some(sp) = rdp_straight_polyline(&run, rdp_eps, drift_samples) {
-                out.push(sp);
+                out.push(TransitPath {
+                    path: sp,
+                    color: TRANSIT.to_string(),
+                });
             }
         }
     }
 
     out
+}
+
+/// Return the approximate arc-length midpoint and unit tangent `(dx, dy)` of a transit
+/// `SmoothPath` in viewport pixels.
+pub fn transit_path_midpoint(path: &SmoothPath) -> ((f64, f64), (f64, f64)) {
+    let mut pts = vec![path.start];
+    for seg in &path.segments {
+        match *seg {
+            PathSegment::LineTo(x, y) => pts.push((x, y)),
+            PathSegment::CubicTo { end, .. } => pts.push(end),
+        }
+    }
+    let total = polyline_len(&pts);
+    if total < 1e-6 || pts.len() < 2 {
+        return (path.start, (1.0, 0.0));
+    }
+    let half = total * 0.5;
+    let mut acc = 0.0;
+    for w in pts.windows(2) {
+        let dx = w[1].0 - w[0].0;
+        let dy = w[1].1 - w[0].1;
+        let seg_len = dx.hypot(dy);
+        if acc + seg_len >= half && seg_len > 1e-6 {
+            let t = (half - acc) / seg_len;
+            return (
+                (w[0].0 + t * dx, w[0].1 + t * dy),
+                (dx / seg_len, dy / seg_len),
+            );
+        }
+        acc += seg_len;
+    }
+    (*pts.last().unwrap(), (1.0, 0.0))
 }

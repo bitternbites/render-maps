@@ -22,7 +22,8 @@ use crate::io::cache::{CacheStore, StagedTempFile};
 use crate::map::projection::TileCoord;
 use crate::render::verify::decode_png_to_rgb;
 use crate::style::{
-    FONT_SHA256, FONT_URL, OPENFREEMAP_TILEJSON_URL, OSM_TILE_URL_TEMPLATE, USER_AGENT,
+    FONT_SHA256, FONT_URL, OPENFREEMAP_TILEJSON_URL, OSM_MAP_API_URL, OSM_TILE_URL_TEMPLATE,
+    USER_AGENT,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -607,6 +608,198 @@ fn is_valid_pbf_blob(raw: &[u8]) -> bool {
 
 fn is_valid_osm_png(raw: &[u8]) -> bool {
     matches!(decode_png_to_rgb(raw, "<osm-tile>"), Ok((256, 256, _)))
+}
+
+#[derive(Debug, Deserialize)]
+struct OsmMapResp {
+    #[serde(default)]
+    elements: Vec<OsmMapElement>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OsmMapElement {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    lat: f64,
+    #[serde(default)]
+    lon: f64,
+    #[serde(default)]
+    nodes: Vec<i64>,
+    #[serde(default)]
+    members: Vec<OsmMapMember>,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OsmMapMember {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(rename = "ref", default)]
+    ref_id: i64,
+}
+
+fn parse_osm_transit_color(
+    raw: &[u8],
+    target_lat: f64,
+    target_lon: f64,
+    target_dir_xy: (f64, f64),
+) -> Option<String> {
+    let doc: OsmMapResp = serde_json::from_slice(raw).ok()?;
+    let mut node_coords: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+    let mut way_nodes: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    let mut way_colors: BTreeMap<i64, String> = BTreeMap::new();
+    let mut fallback_color: Option<String> = None;
+
+    for el in &doc.elements {
+        match el.kind.as_str() {
+            "node" => {
+                node_coords.insert(el.id, (el.lat, el.lon));
+            }
+            "way" => {
+                way_nodes.insert(el.id, el.nodes.clone());
+            }
+            "relation" => {
+                let route = el.tags.get("route").map(|s| s.as_str()).unwrap_or("");
+                if !matches!(route, "subway" | "light_rail") {
+                    continue;
+                }
+                if let Some(color) = el
+                    .tags
+                    .get("colour")
+                    .or_else(|| el.tags.get("color"))
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    if fallback_color.is_none() {
+                        fallback_color = Some(color.to_string());
+                    }
+                    for m in &el.members {
+                        if m.kind == "way" {
+                            way_colors.entry(m.ref_id).or_insert_with(|| color.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Score each candidate subway/light_rail way by distance to `(target_lat, target_lon)`
+    // and directional alignment with `target_dir_xy` (screen x = +lon, screen y = -lat).
+    let cos_lat = target_lat.to_radians().cos().max(0.1);
+    let mut best: Option<(f64, String)> = None;
+    for (way_id, color) in way_colors {
+        let Some(nodes) = way_nodes.get(&way_id) else {
+            continue;
+        };
+        for w in nodes.windows(2) {
+            let (Some(&(lat1, lon1)), Some(&(lat2, lon2))) =
+                (node_coords.get(&w[0]), node_coords.get(&w[1]))
+            else {
+                continue;
+            };
+            let ax = (lon1 - target_lon) * cos_lat;
+            let ay = -(lat1 - target_lat);
+            let bx = (lon2 - target_lon) * cos_lat;
+            let by = -(lat2 - target_lat);
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len2 = dx * dx + dy * dy;
+            if len2 < 1e-16 {
+                continue;
+            }
+            let t = ((-ax * dx - ay * dy) / len2).clamp(0.0, 1.0);
+            let px = ax + t * dx;
+            let py = ay + t * dy;
+            let dist = px.hypot(py);
+            let len = len2.sqrt();
+            let align = ((dx / len) * target_dir_xy.0 + (dy / len) * target_dir_xy.1).abs();
+            // Prefer aligned ways; penalize perpendicular crossing lines at interchanges.
+            let score = dist * (2.0 - align);
+            if best.as_ref().map_or(true, |cur| score < cur.0) {
+                best = Some((score, color.clone()));
+            }
+        }
+    }
+    best.map(|(_, c)| c).or(fallback_color)
+}
+
+impl Fetcher {
+    /// Probe the official OSM 0.6 `map.json` API with a tiny ~85 m bbox around `(lat, lon)`
+    /// to find the `colour` tag of the `subway` or `light_rail` route relation best matching
+    /// `(lat, lon)` and screen-space tangent `dir_xy`.
+    /// Cached on disk; returns `None` on any error so rendering never fails.
+    pub async fn fetch_transit_color_at(
+        &self,
+        cache: &CacheStore,
+        lat: f64,
+        lon: f64,
+        dir_xy: (f64, f64),
+        refresh: bool,
+    ) -> Option<String> {
+        let key_str = format!("osm06v6:{lat:.4},{lon:.4},{:.1},{:.1}", dir_xy.0, dir_xy.1);
+        let key = &sha256_hex(key_str.as_bytes())[..16];
+        let cache_path = cache.overpass_transit_path(key);
+
+        if !refresh && cache_path.exists() {
+            if let Ok(text) = fs::read_to_string(&cache_path) {
+                let trimmed = text.trim();
+                return (trimmed != "none" && !trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            cache.remove_corrupt(&cache_path);
+        }
+
+        // Start tight (~85 m) to stay well under OSM's 50k node limit; widen once (~190 m)
+        // if a long straight tunnel has no OSM nodes inside the inner box.
+        let mut color: Option<String> = None;
+        for half_deg in [0.0008_f64, 0.0018_f64] {
+            let url = format!(
+                "{OSM_MAP_API_URL}?bbox={:.5},{:.5},{:.5},{:.5}",
+                lon - half_deg,
+                lat - half_deg,
+                lon + half_deg,
+                lat + half_deg
+            );
+            let resp = match self
+                .client
+                .get(&url)
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    tracing::warn!(status = %r.status(), half_deg, "OSM 0.6 transit color HTTP error");
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, half_deg, "OSM 0.6 transit color fetch failed");
+                    break;
+                }
+            };
+            let bytes = match resp.bytes().await {
+                Ok(b) => b,
+                Err(err) => {
+                    tracing::warn!(error = %err, half_deg, "OSM 0.6 transit color read failed");
+                    break;
+                }
+            };
+            color = parse_osm_transit_color(&bytes, lat, lon, dir_xy);
+            if color.is_some() {
+                break;
+            }
+        }
+        let cached_val = color.as_deref().unwrap_or("none");
+        if let Ok(staged) = StagedTempFile::write(&cache_path, cached_val.as_bytes()) {
+            let _ = staged.commit_replace(false);
+        }
+        tracing::debug!(lat, lon, color = ?color, "OSM 0.6 transit color resolved");
+        color
+    }
 }
 
 #[cfg(test)]

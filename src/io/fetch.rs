@@ -1,3 +1,10 @@
+//! Concurrent HTTP fetching with retries, cache probing, and font verification.
+//!
+//! [`Fetcher`] enforces separate concurrency limits for OpenFreeMap and OSM
+//! tile servers, retries transient failures with exponential backoff, and
+//! validates cached tiles before reuse. [`load_cached_font`] verifies the
+//! cached CJK font's SHA-256 digest without constructing an HTTP client.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;

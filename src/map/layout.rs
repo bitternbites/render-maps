@@ -1,3 +1,10 @@
+//! Deterministic collision-avoiding placement for map labels and landmarks.
+//!
+//! [`TextMeasurer`] measures glyph bounds directly from the locked font bytes,
+//! and [`CollisionPlacer`] greedily places landmarks and labels within safe
+//! canvas margins while reserving space around the center pin marker. Dropped
+//! candidates and their [`DropReason`] are recorded in [`LayoutReport`].
+
 use crate::error::RenderError;
 use crate::map::classify::{LabelCandidate, LandmarkIcon};
 use crate::style::{

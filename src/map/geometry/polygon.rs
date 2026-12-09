@@ -1,3 +1,10 @@
+//! Integer-grid tile clipping, cross-tile polygon union, and viewport clipping.
+//!
+//! Clips each tile polygon to its exact `[0, NORM_EXTENT]` tile box using
+//! `i_overlay`, unions adjacent tiles in the shared relative integer grid while
+//! preserving interior holes, projects to viewport pixels, and filters out
+//! sliver polygons below the minimum area threshold.
+
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay::{Overlay, ShapeType};
 use i_overlay::core::overlay_rule::OverlayRule;

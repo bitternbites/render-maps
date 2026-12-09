@@ -1,3 +1,9 @@
+//! Polyline tile-boundary clipping and cross-tile endpoint stitching.
+//!
+//! Clips tile polylines with Liang-Barsky against each tile's exact boundary,
+//! projects to viewport pixels, and merges degree-2 matching endpoints across
+//! tile seams when distance and tangent angle are within tolerance.
+
 use std::collections::BTreeMap;
 
 use crate::map::classify::{LineStitchKey, TileLine};

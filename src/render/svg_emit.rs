@@ -1,3 +1,9 @@
+//! Emits the 1200x1200 vector SVG with patterns, smooth paths, and labels.
+//!
+//! Serializes fill patterns, natural zones, water, roads, transit, landmark
+//! badges (using Material Design Icon paths), haloed text labels, the center
+//! pin marker, and custom `render-maps` XML metadata in deterministic order.
+
 use std::borrow::Cow;
 use std::fmt::Write as _;
 

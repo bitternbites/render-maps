@@ -1,3 +1,16 @@
+//! Cross-tile merging, viewport clipping, and drift-bounded curve smoothing.
+//!
+//! Converts classified integer-grid tile features into viewport-space
+//! [`SmoothPath`] and [`SmoothPolygon`] primitives ready for SVG emission:
+//!
+//! - Polygons are clipped to tile bounds, unioned across seams via
+//!   [`union_tile_polygons`], and clipped to the viewport with a bleed margin.
+//! - Roads and waterways are stitched across tile seams via
+//!   [`stitch_tile_lines`] and smoothed with drift-bounded Catmull-Rom cubics.
+//! - Transit lines collapse parallel dual tracks into straight RDP centerlines.
+//!
+//! Smoothing deviation is tracked in [`DriftMetrics`].
+
 mod polygon;
 mod smooth;
 mod stitch;

@@ -1,3 +1,9 @@
+//! Web Mercator coordinate projection and tile grid span calculations.
+//!
+//! [`Viewport`] centers a 1200x1200 px canvas on a target coordinate at zoom
+//! `14..=16` and computes deterministic row-major [`TileGridSpan`] grids for
+//! both OpenFreeMap MVT tiles (capped at zoom 14) and OSM raster tiles.
+
 use std::f64::consts::PI;
 
 use crate::io::input::Coord;

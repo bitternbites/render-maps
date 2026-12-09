@@ -1,3 +1,10 @@
+//! OSM raster tile stitching, bilinear cropping, and 50/50 overlay blending.
+//!
+//! [`decode_png_to_rgb`] normalizes palette, grayscale, and RGBA PNGs onto the
+//! opaque land background. [`build_osm_basemap_rgb`] stitches 256x256 OSM
+//! tiles and applies subpixel bilinear cropping to align with the 1200x1200
+//! vector viewport before [`blend_overlay_50_50`] composites the two images.
+
 use std::collections::BTreeMap;
 use std::io::Cursor;
 

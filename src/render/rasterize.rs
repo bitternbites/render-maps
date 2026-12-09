@@ -1,3 +1,10 @@
+//! Isolated SVG rasterization and PNG encoding with physical DPI metadata.
+//!
+//! [`rasterize_svg_to_rgb`] enforces a 10 MB payload cap, disables system font
+//! fallback so only the provided font bytes are used, and blocks all external
+//! or data-URI image references. [`encode_png_with_phys`] writes a 24-bit RGB
+//! PNG with a `pHYs` chunk matching the 70 mm print size (435 DPI).
+
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;

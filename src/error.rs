@@ -1,3 +1,9 @@
+//! Structured pipeline errors with stage names and user-facing recovery hints.
+//!
+//! Every [`RenderError`] variant records the failing target (URL, tile coord,
+//! or file path) and maps to a pipeline stage via [`RenderError::stage`] plus
+//! an actionable CLI hint via [`RenderError::hint`].
+
 use std::path::PathBuf;
 use thiserror::Error;
 

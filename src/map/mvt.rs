@@ -1,3 +1,10 @@
+//! Mapbox Vector Tile decoding into a normalized relative integer tile grid.
+//!
+//! Transparently gunzips compressed tiles, filters to `TARGET_LAYERS`, scales
+//! each tile's local extent to `NORM_EXTENT` (4096), and offsets coordinates
+//! by `(rel_tx, rel_ty)` so adjacent tiles share an exact integer grid. Point
+//! features outside `[0, extent)` are dropped to avoid tile-buffer duplicates.
+
 use std::collections::BTreeMap;
 use std::io::Read;
 

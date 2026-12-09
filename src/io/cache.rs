@@ -1,3 +1,11 @@
+//! XDG cache layout and atomic temporary file staging for tiles and fonts.
+//!
+//! [`CacheStore`] resolves `$XDG_CACHE_HOME/render-maps/v1` (falling back to
+//! `$HOME/.cache/render-maps/v1`) and organizes OpenFreeMap MVT snapshots by
+//! version, OSM raster tiles by `z/x/y`, and the verified CJK font.
+//! [`StagedTempFile`] writes to a sibling temporary file and cleans up on drop
+//! unless explicitly committed, preventing partial writes on failure.
+
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};

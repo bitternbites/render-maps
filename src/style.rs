@@ -1,3 +1,10 @@
+//! Canvas dimensions, muted palette, typography, and geometry thresholds.
+//!
+//! All visual constants are locked to the 70 mm x 70 mm (1200x1200 px at
+//! 435 DPI) print specification, including stroke widths, label budgets,
+//! RDP/Catmull-Rom tolerances, upstream tile endpoints, and the SHA-256 pinned
+//! Noto Sans CJK TC font asset.
+
 // Canvas, print, and zoom specifications
 pub const CANVAS_PX: u32 = 1200;
 pub const PHYSICAL_MM: f64 = 70.0;

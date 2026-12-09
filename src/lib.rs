@@ -1,3 +1,21 @@
+//! Deterministic muted-color ecology map generator for 70 mm square prints.
+//!
+//! This crate turns a Google Maps coordinate link (or pre-fetched vector tiles)
+//! into a 1200x1200 px (435 DPI) vector SVG, a rasterized 24-bit RGB PNG, and
+//! an optional 50/50 OpenStreetMap verification overlay.
+//!
+//! # Pipeline Overview
+//!
+//! 1. [`io`] parses coordinates, manages the XDG cache, and fetches OpenFreeMap
+//!    MVT tiles, OSM verification tiles, and the locked CJK font.
+//! 2. [`map`] projects coordinates, decodes and classifies MVT features, merges
+//!    and smooths geometry across tile boundaries, and places labels.
+//! 3. [`render`] emits the vector SVG, rasterizes it with an isolated font
+//!    database, and composites optional OSM verification overlays.
+//!
+//! Library callers and deterministic tests can bypass network I/O via
+//! [`render_from_tiles`].
+
 pub mod error;
 pub mod io;
 pub mod map;

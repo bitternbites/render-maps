@@ -1,3 +1,9 @@
+//! CLI entrypoint for rendering Google Maps links and re-rasterizing SVGs.
+//!
+//! Exposes two subcommands: `render` (end-to-end fetch, geometry, SVG, PNG,
+//! and optional OSM verification overlay) and `rasterize` (re-render a locally
+//! edited SVG to a 1200x1200 435-DPI PNG). Diagnostic logs go to `stderr`.
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 

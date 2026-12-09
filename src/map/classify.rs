@@ -1,3 +1,10 @@
+//! Maps decoded MVT features into styled zones, waterways, roads, and labels.
+//!
+//! Assigns raw OpenMapTiles layers to semantic buckets (`NaturalZoneKind`,
+//! `WaterwayKind`, `RoadKind`, transit, water areas, labels, and landmarks),
+//! selects preferred Traditional Chinese names, and computes deterministic
+//! ranking keys for downstream geometry merging and label placement.
+
 use std::collections::BTreeMap;
 
 use geo::InteriorPoint;

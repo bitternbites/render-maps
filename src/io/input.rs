@@ -1,3 +1,10 @@
+//! Google Maps URL coordinate parsing and output filename stem validation.
+//!
+//! Accepts `https://www.google.com/maps?q=loc:<lat>,<lon>` links within Web
+//! Mercator latitude bounds ([`MAX_MERCATOR_LAT`]) and rejects deferred v1
+//! formats (short links, `/@` place URLs, GPX, and image files) with distinct
+//! error variants. Also validates and generates safe output filename stems.
+
 use url::Url;
 
 use crate::error::RenderError;

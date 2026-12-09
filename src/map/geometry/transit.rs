@@ -1,3 +1,9 @@
+//! Transit line deduplication and straight RDP centerline extraction.
+//!
+//! Joins internal bridge/tunnel way splits, collapses parallel dual-track rail
+//! pairs into a single centerline, snaps short branch endpoints onto accepted
+//! tracks, and emits crisp straight RDP `LineTo` segments.
+
 use crate::map::classify::TileLine;
 use crate::map::projection::{TileGridSpan, Viewport};
 

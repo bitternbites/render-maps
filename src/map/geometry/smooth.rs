@@ -1,3 +1,10 @@
+//! RDP simplification and centripetal Catmull-Rom smoothing with drift bounds.
+//!
+//! Simplifies polylines and closed rings with Ramer-Douglas-Peucker, then fits
+//! centripetal Catmull-Rom (`alpha = 0.5`) cubic Beziers. Each segment is
+//! checked against `MAX_SMOOTH_DRIFT_PX` by stepping down tension (`0.5`,
+//! `0.25`, `0.125`) and falling back to straight `LineTo` segments if needed.
+
 use geo::Simplify;
 use geo_types::{Coord as GeoCoord, LineString};
 

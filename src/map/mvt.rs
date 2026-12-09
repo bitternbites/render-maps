@@ -52,16 +52,11 @@ pub struct DecodedFeature {
     pub geom: IntGeom,
 }
 
-fn maybe_gunzip(raw: &[u8], target: &str) -> Result<Vec<u8>, RenderError> {
+fn maybe_gunzip(raw: &[u8]) -> Result<Vec<u8>, RenderError> {
     if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
         let mut decoder = GzDecoder::new(raw);
         let mut out = Vec::new();
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|e| RenderError::MvtDecode {
-                target: target.to_string(),
-                message: format!("failed to gunzip MVT tile: {e}"),
-            })?;
+        decoder.read_to_end(&mut out)?;
         Ok(out)
     } else {
         Ok(raw.to_vec())
@@ -246,31 +241,16 @@ pub fn decode_mvt_grid(
         if raw.is_empty() {
             continue;
         }
-        let target = format!("{}/{}/{}", tile.z, tile.x, tile.y);
-        let bytes = maybe_gunzip(raw, &target)?;
-        let reader = Reader::new(bytes).map_err(|e| RenderError::MvtDecode {
-            target: target.clone(),
-            message: format!("MVT protobuf parse failed: {e}"),
-        })?;
-
-        let meta = reader
-            .get_layer_metadata()
-            .map_err(|e| RenderError::MvtDecode {
-                target: target.clone(),
-                message: format!("failed to read layer metadata: {e}"),
-            })?;
+        let bytes = maybe_gunzip(raw)?;
+        let reader = Reader::new(bytes)?;
+        let meta = reader.get_layer_metadata()?;
 
         for layer_meta in meta {
             if !TARGET_LAYERS.contains(&layer_meta.name.as_str()) {
                 continue;
             }
             let extent = layer_meta.extent.max(1);
-            let features = reader.get_features(layer_meta.layer_index).map_err(|e| {
-                RenderError::MvtDecode {
-                    target: format!("{target}:{}", layer_meta.name),
-                    message: format!("failed to decode layer features: {e}"),
-                }
-            })?;
+            let features = reader.get_features(layer_meta.layer_index)?;
 
             for feat in features {
                 let Some(geom) = convert_geom(&feat.geometry, extent, rel_tx, rel_ty) else {

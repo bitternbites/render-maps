@@ -337,11 +337,7 @@ pub async fn run_render_with(
                     Ok((classified, geom))
                 },
             )
-            .await
-            .map_err(|e| RenderError::MvtDecode {
-                target: "mvt_geometry".to_string(),
-                message: format!("MVT geometry task panicked: {e}"),
-            })??;
+            .await??;
             Ok::<(ClassifiedFeatures, ProcessedGeometry, CacheStats), RenderError>((
                 classified, geom, stats,
             ))
@@ -364,11 +360,7 @@ pub async fn run_render_with(
             let osm_rgb = tokio::task::spawn_blocking(move || {
                 build_osm_basemap_rgb(&raw_tiles, &osm_grid, osm_dx, osm_dy)
             })
-            .await
-            .map_err(|e| RenderError::SvgRasterize {
-                target: "osm_stitch".to_string(),
-                message: format!("OSM basemap stitch task panicked: {e}"),
-            })??;
+            .await??;
             Ok(Some((osm_rgb, stats)))
         }
     };
@@ -398,11 +390,7 @@ pub async fn run_render_with(
     let p2 = tokio::task::spawn_blocking(move || {
         finalize_render(&vp, &classified, &geom, &font_bytes, osm_rgb_opt.as_deref())
     })
-    .await
-    .map_err(|e| RenderError::SvgRasterize {
-        target: "phase2".to_string(),
-        message: format!("Phase 2 render task panicked: {e}"),
-    })??;
+    .await??;
     let FinalizedRender {
         svg: svg_str,
         png: png_bytes,
@@ -448,7 +436,6 @@ fn default_rasterize_out_path(svg_path: &Path) -> PathBuf {
 }
 
 struct PreparedRasterize {
-    svg_path: PathBuf,
     svg_str: String,
     out_png: PathBuf,
     overlay_png: Option<PathBuf>,
@@ -480,17 +467,12 @@ fn prepare_rasterize(args: RasterizeArgs) -> Result<PreparedRasterize, RenderErr
     }
 
     let svg_str = read_svg_bounded(&args.svg_path)?;
-    let osm_bytes = if let Some(ref osm_path) = args.osm_png {
-        Some(fs::read(osm_path).map_err(|e| RenderError::CacheIo {
-            target: osm_path.display().to_string(),
-            message: format!("failed to read OSM verification PNG: {e}"),
-        })?)
-    } else {
-        None
+    let osm_bytes = match args.osm_png {
+        Some(ref osm_path) => Some(fs::read(osm_path)?),
+        None => None,
     };
 
     Ok(PreparedRasterize {
-        svg_path: args.svg_path,
         svg_str,
         out_png,
         overlay_png: args.overlay_png,
@@ -530,17 +512,12 @@ async fn finish_rasterize(
     prep: PreparedRasterize,
     font_bytes: Arc<Vec<u8>>,
 ) -> Result<Vec<PathBuf>, RenderError> {
-    let svg_path = prep.svg_path;
     let svg_str = prep.svg_str;
     let osm_bytes = prep.osm_bytes;
     let (png_bytes, overlay_bytes_opt) = tokio::task::spawn_blocking(move || {
         rasterize_with_font(&svg_str, &font_bytes, osm_bytes.as_deref())
     })
-    .await
-    .map_err(|e| RenderError::SvgRasterize {
-        target: svg_path.display().to_string(),
-        message: format!("rasterize task panicked: {e}"),
-    })??;
+    .await??;
 
     let mut outputs = vec![(prep.out_png, png_bytes)];
     if let (Some(ov_path), Some(ov_bytes)) = (prep.overlay_png, overlay_bytes_opt) {

@@ -17,14 +17,10 @@ use crate::style::{CANVAS_PX, FONT_FAMILY, LAND_RGB, MAX_SVG_BYTES};
 
 /// Read an SVG file after verifying it does not exceed `MAX_SVG_BYTES` (10 MB).
 pub fn read_svg_bounded(path: &Path) -> Result<String, RenderError> {
-    let target = path.display().to_string();
-    let meta = fs::metadata(path).map_err(|e| RenderError::CacheIo {
-        target: target.clone(),
-        message: format!("failed to stat SVG file: {e}"),
-    })?;
+    let meta = fs::metadata(path)?;
     if meta.len() > MAX_SVG_BYTES {
         return Err(RenderError::SvgRasterize {
-            target,
+            target: path.display().to_string(),
             message: format!(
                 "SVG file size {} bytes exceeds maximum allowed {} bytes",
                 meta.len(),
@@ -32,10 +28,7 @@ pub fn read_svg_bounded(path: &Path) -> Result<String, RenderError> {
             ),
         });
     }
-    fs::read_to_string(path).map_err(|e| RenderError::CacheIo {
-        target,
-        message: format!("failed to read SVG file: {e}"),
-    })
+    Ok(fs::read_to_string(path)?)
 }
 
 /// Rasterize an SVG document to a 24-bit RGB buffer (`1200 * 1200 * 3`) using ONLY `font_bytes`.
@@ -73,10 +66,7 @@ pub fn rasterize_svg_to_rgb(svg_str: &str, font_bytes: &[u8]) -> Result<Vec<u8>,
     opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
     opt.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
 
-    let tree = Tree::from_str(svg_str, &opt).map_err(|e| RenderError::SvgRasterize {
-        target: "<svg>".to_string(),
-        message: format!("usvg parse failed: {e}"),
-    })?;
+    let tree = Tree::from_str(svg_str, &opt)?;
 
     let mut pixmap =
         Pixmap::new(CANVAS_PX, CANVAS_PX).ok_or_else(|| RenderError::SvgRasterize {
@@ -133,18 +123,8 @@ pub fn encode_png_with_phys(
             yppu: ppm,
             unit: png::Unit::Meter,
         }));
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| RenderError::SvgRasterize {
-                target: "<png>".to_string(),
-                message: format!("failed to write PNG header: {e}"),
-            })?;
-        writer
-            .write_image_data(rgb)
-            .map_err(|e| RenderError::SvgRasterize {
-                target: "<png>".to_string(),
-                message: format!("failed to write PNG image data: {e}"),
-            })?;
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(rgb)?;
     }
     Ok(out)
 }

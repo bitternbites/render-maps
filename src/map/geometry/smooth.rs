@@ -5,8 +5,8 @@
 //! checked against `MAX_SMOOTH_DRIFT_PX` by stepping down tension (`0.5`,
 //! `0.25`, `0.125`) and falling back to straight `LineTo` segments if needed.
 
-use geo::Simplify;
-use geo_types::{Coord as GeoCoord, LineString};
+use geo::{EuclideanDistance, Simplify};
+use geo_types::{Coord as GeoCoord, Line, LineString, Point};
 
 use crate::style::MAX_SMOOTH_DRIFT_PX;
 
@@ -16,33 +16,16 @@ use super::{PathSegment, SmoothPath, CLIP_MAX, CLIP_MIN};
 // RDP + Centripetal Catmull-Rom (alpha=0.5) + Raw-Vertex Drift Bounds
 // ============================================================================
 
-fn point_to_segment_dist(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
-    let dx = b.0 - a.0;
-    let dy = b.1 - a.1;
-    let len2 = dx * dx + dy * dy;
-    if len2 < 1e-12 {
-        return (p.0 - a.0).hypot(p.1 - a.1);
-    }
-    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0);
-    let proj = (a.0 + t * dx, a.1 + t * dy);
-    (p.0 - proj.0).hypot(p.1 - proj.1)
-}
-
 fn point_to_polyline_dist(p: (f64, f64), poly: &[(f64, f64)]) -> f64 {
-    if poly.is_empty() {
-        return 0.0;
+    let pt = Point::from(p);
+    match poly {
+        [] => 0.0,
+        [only] => pt.euclidean_distance(&Point::from(*only)),
+        _ => poly
+            .windows(2)
+            .map(|w| pt.euclidean_distance(&Line::new(w[0], w[1])))
+            .fold(f64::INFINITY, f64::min),
     }
-    if poly.len() == 1 {
-        return (p.0 - poly[0].0).hypot(p.1 - poly[0].1);
-    }
-    let mut best = f64::INFINITY;
-    for w in poly.windows(2) {
-        let d = point_to_segment_dist(p, w[0], w[1]);
-        if d < best {
-            best = d;
-        }
-    }
-    best
 }
 
 fn eval_cubic(

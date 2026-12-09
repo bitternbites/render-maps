@@ -6,16 +6,15 @@
 //! [`StagedTempFile`] writes to a sibling temporary file and cleans up on drop
 //! unless explicitly committed, preventing partial writes on failure.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use tempfile::NamedTempFile;
 
 use crate::error::RenderError;
 use crate::map::projection::TileCoord;
 use crate::style::FONT_FILENAME;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct CacheStore {
@@ -88,10 +87,7 @@ impl CacheStore {
         if !dir.exists() {
             return Ok(());
         }
-        let entries = fs::read_dir(&dir).map_err(|e| RenderError::CacheIo {
-            target: dir.display().to_string(),
-            message: format!("failed to read MVT cache directory: {e}"),
-        })?;
+        let entries = fs::read_dir(&dir)?;
         for entry in entries.flatten() {
             let p = entry.path();
             if p.is_dir() {
@@ -109,47 +105,25 @@ impl CacheStore {
     }
 }
 
-/// RAII staged temporary file that auto-removes itself on drop unless committed.
+/// RAII staged temporary file backed by `tempfile::NamedTempFile`.
 pub struct StagedTempFile {
     target: PathBuf,
-    temp_path: PathBuf,
-    committed: bool,
+    temp: NamedTempFile,
 }
 
 impl StagedTempFile {
     pub fn write(target: impl Into<PathBuf>, bytes: &[u8]) -> Result<Self, RenderError> {
         let target = target.into();
-        if let Some(parent) = target.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| RenderError::CacheIo {
-                    target: parent.display().to_string(),
-                    message: format!("failed to create parent directory: {e}"),
-                })?;
-            }
-        }
-        let pid = std::process::id();
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let file_name = target
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("output");
-        let temp_path = target.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
 
-        let mut file = File::create(&temp_path).map_err(|e| RenderError::CacheIo {
-            target: temp_path.display().to_string(),
-            message: format!("failed to create temp file: {e}"),
-        })?;
-        file.write_all(bytes).map_err(|e| RenderError::CacheIo {
-            target: temp_path.display().to_string(),
-            message: format!("failed to write temp file: {e}"),
-        })?;
-        drop(file);
+        let mut temp = NamedTempFile::new_in(parent)?;
+        temp.write_all(bytes)?;
 
-        Ok(Self {
-            target,
-            temp_path,
-            committed: false,
-        })
+        Ok(Self { target, temp })
     }
 
     pub fn target(&self) -> &Path {
@@ -157,79 +131,46 @@ impl StagedTempFile {
     }
 
     fn sync_temp(&self) -> Result<(), RenderError> {
-        let file = File::open(&self.temp_path).map_err(|e| RenderError::CacheIo {
-            target: self.temp_path.display().to_string(),
-            message: format!("failed to open temp file for fsync: {e}"),
-        })?;
-        file.sync_all().map_err(|e| RenderError::CacheIo {
-            target: self.temp_path.display().to_string(),
-            message: format!("failed to fsync temp file: {e}"),
-        })
-    }
-
-    /// Atomically replace target via `rename`.
-    pub fn commit_replace(mut self, fsync: bool) -> Result<(), RenderError> {
-        if fsync {
-            self.sync_temp()?;
-        }
-        fs::rename(&self.temp_path, &self.target).map_err(|e| RenderError::CacheIo {
-            target: self.target.display().to_string(),
-            message: format!("failed to atomically rename into target: {e}"),
-        })?;
-        self.committed = true;
+        self.temp.as_file().sync_all()?;
         Ok(())
     }
 
-    /// Atomically commit without overwriting an existing target (`hard_link` + `unlink`).
-    /// Falls back gracefully to existence check + `rename` on filesystems that disallow hard links.
-    pub fn commit_no_clobber(mut self, fsync: bool) -> Result<(), RenderError> {
+    /// Atomically replace target via `rename`.
+    pub fn commit_replace(self, fsync: bool) -> Result<(), RenderError> {
         if fsync {
             self.sync_temp()?;
         }
-        match fs::hard_link(&self.temp_path, &self.target) {
-            Ok(()) => {
-                let _ = fs::remove_file(&self.temp_path);
-                self.committed = true;
-                Ok(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(RenderError::OutputExists {
-                    path: self.target.clone(),
-                })
+        self.temp.persist(&self.target)?;
+        Ok(())
+    }
+
+    /// Atomically commit without overwriting an existing target.
+    /// Falls back to existence check + `rename` if the filesystem disallows hard links.
+    pub fn commit_no_clobber(self, fsync: bool) -> Result<(), RenderError> {
+        if fsync {
+            self.sync_temp()?;
+        }
+        match self.temp.persist_noclobber(&self.target) {
+            Ok(_) => Ok(()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(RenderError::OutputExists { path: self.target })
             }
             Err(e)
-                if e.kind() == std::io::ErrorKind::Unsupported
-                    || e.kind() == std::io::ErrorKind::PermissionDenied =>
+                if e.error.kind() == std::io::ErrorKind::Unsupported
+                    || e.error.kind() == std::io::ErrorKind::PermissionDenied =>
             {
                 tracing::debug!(
                     target = %self.target.display(),
-                    error = %e,
+                    error = %e.error,
                     "hard_link unsupported on filesystem; falling back to existence check + rename"
                 );
                 if self.target.exists() {
-                    return Err(RenderError::OutputExists {
-                        path: self.target.clone(),
-                    });
+                    return Err(RenderError::OutputExists { path: self.target });
                 }
-                fs::rename(&self.temp_path, &self.target).map_err(|re| RenderError::CacheIo {
-                    target: self.target.display().to_string(),
-                    message: format!("failed to rename into target: {re}"),
-                })?;
-                self.committed = true;
+                e.file.persist(&self.target)?;
                 Ok(())
             }
-            Err(e) => Err(RenderError::CacheIo {
-                target: self.target.display().to_string(),
-                message: format!("failed to commit output file: {e}"),
-            }),
-        }
-    }
-}
-
-impl Drop for StagedTempFile {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.temp_path);
+            Err(e) => Err(e.into()),
         }
     }
 }
@@ -246,7 +187,7 @@ mod tests {
 
         let tmp_path = {
             let staged = StagedTempFile::write(&target, b"uncommitted").unwrap();
-            let p = staged.temp_path.clone();
+            let p = staged.temp.path().to_path_buf();
             assert!(p.exists());
             p
         };

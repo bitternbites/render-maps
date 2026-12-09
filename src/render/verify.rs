@@ -16,17 +16,9 @@ use crate::style::{CANVAS_PX, LAND_RGB};
 pub fn decode_png_to_rgb(bytes: &[u8], target: &str) -> Result<(u32, u32, Vec<u8>), RenderError> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().map_err(|e| RenderError::SvgRasterize {
-        target: target.to_string(),
-        message: format!("failed to decode PNG header: {e}"),
-    })?;
+    let mut reader = decoder.read_info()?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader
-        .next_frame(&mut buf)
-        .map_err(|e| RenderError::SvgRasterize {
-            target: target.to_string(),
-            message: format!("failed to decode PNG frame: {e}"),
-        })?;
+    let info = reader.next_frame(&mut buf)?;
     let data = &buf[..info.buffer_size()];
     let w = info.width;
     let h = info.height;

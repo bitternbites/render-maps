@@ -73,10 +73,7 @@ pub async fn load_cached_font(
     let p_clone = font_path.clone();
     let exp_clone = expected_sha.to_string();
     let check = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, RenderError> {
-        let bytes = fs::read(&p_clone).map_err(|e| RenderError::CacheIo {
-            target: p_clone.display().to_string(),
-            message: format!("failed to read cached font: {e}"),
-        })?;
+        let bytes = fs::read(&p_clone)?;
         let actual = sha256_hex(&bytes);
         if actual == exp_clone {
             Ok(Some(bytes))
@@ -90,11 +87,7 @@ pub async fn load_cached_font(
             Ok(None)
         }
     })
-    .await
-    .map_err(|e| RenderError::FontIntegrity {
-        target: font_path.display().to_string(),
-        message: format!("font verification task panicked: {e}"),
-    })??;
+    .await??;
 
     if let Some(valid_bytes) = check {
         tracing::debug!(path = %font_path.display(), bytes = valid_bytes.len(), "font cache hit");
@@ -119,7 +112,7 @@ async fn probe_cached_tiles(
         };
         return Ok((BTreeMap::new(), tiles, stats));
     }
-    tokio::task::spawn_blocking(move || {
+    Ok(tokio::task::spawn_blocking(move || {
         let mut results: BTreeMap<TileCoord, Vec<u8>> = BTreeMap::new();
         let mut stats = CacheStats::default();
         let mut to_fetch: Vec<TileCoord> = Vec::new();
@@ -147,11 +140,7 @@ async fn probe_cached_tiles(
         }
         (results, to_fetch, stats)
     })
-    .await
-    .map_err(|e| RenderError::CacheIo {
-        target: kind_label.to_string(),
-        message: format!("cache probe task panicked: {e}"),
-    })
+    .await?)
 }
 
 impl Fetcher {
@@ -178,11 +167,7 @@ impl Fetcher {
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .timeout(TOTAL_TIMEOUT)
-            .build()
-            .map_err(|e| RenderError::Network {
-                target: "reqwest::Client".to_string(),
-                message: format!("failed to build HTTP client: {e}"),
-            })?;
+            .build()?;
 
         Ok(Self {
             client,
@@ -205,10 +190,7 @@ impl Fetcher {
 
         for attempt in 0..=MAX_RETRIES {
             let resp_res: Result<(), (String, Option<Duration>, bool)> = {
-                let _permit = sem.acquire().await.map_err(|e| RenderError::Network {
-                    target: url.to_string(),
-                    message: format!("semaphore closed: {e}"),
-                })?;
+                let _permit = sem.acquire().await?;
 
                 match self.client.get(url).send().await {
                     Ok(resp) => {
@@ -304,11 +286,7 @@ impl Fetcher {
             StagedTempFile::write(&p_clone, &bytes)?.commit_replace(true)?;
             Ok(bytes)
         })
-        .await
-        .map_err(|e| RenderError::FontIntegrity {
-            target: self.font_url.clone(),
-            message: format!("font hashing/commit task panicked: {e}"),
-        })??;
+        .await??;
 
         tracing::info!(path = %font_path.display(), bytes = verified.len(), "font verified and cached");
         Ok(Arc::new(verified))
@@ -443,7 +421,7 @@ impl Fetcher {
             return Ok(BatchResult::Complete(results, stats));
         }
 
-        let mut set = JoinSet::new();
+        let mut set: JoinSet<Result<_, RenderError>> = JoinSet::new();
         for tile in to_fetch {
             let fetcher = self.clone();
             let cache_clone = cache.clone();
@@ -468,11 +446,7 @@ impl Fetcher {
                             StagedTempFile::write(&path, &bytes)?.commit_replace(false)?;
                             Ok(bytes)
                         })
-                        .await
-                        .map_err(|e| RenderError::MvtDecode {
-                            target: "mvt_validate".to_string(),
-                            message: format!("MVT validation task panicked: {e}"),
-                        })??;
+                        .await??;
                         Ok((tile, Some(validated), None))
                     }
                 }
@@ -480,10 +454,7 @@ impl Fetcher {
         }
 
         while let Some(joined) = set.join_next().await {
-            let item = joined.map_err(|e| RenderError::Network {
-                target: "mvt_fetch_task".to_string(),
-                message: format!("MVT fetch task panicked: {e}"),
-            })??;
+            let item = joined??;
             match item {
                 (tile, Some(bytes), None) => {
                     results.insert(tile, bytes);
@@ -553,11 +524,7 @@ impl Fetcher {
                             StagedTempFile::write(&path, &bytes)?.commit_replace(false)?;
                             Ok(bytes)
                         })
-                        .await
-                        .map_err(|e| RenderError::Network {
-                            target: "osm_validate".to_string(),
-                            message: format!("OSM validation task panicked: {e}"),
-                        })??;
+                        .await??;
                         Ok((tile, validated))
                     }
                 }
@@ -565,10 +532,7 @@ impl Fetcher {
         }
 
         while let Some(joined) = set.join_next().await {
-            let (tile, bytes) = joined.map_err(|e| RenderError::Network {
-                target: "osm_fetch_task".to_string(),
-                message: format!("OSM fetch task panicked: {e}"),
-            })??;
+            let (tile, bytes) = joined??;
             results.insert(tile, bytes);
         }
 
